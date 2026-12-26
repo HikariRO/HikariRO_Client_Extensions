@@ -98,6 +98,80 @@ static int daily_hit(RECT rect, int x, int y) {
 }
 
 
+/* Store positions relative to the game's client area, not the desktop.
+ * The HUD continues to follow the game on window moves and resolution changes. */
+typedef struct DailyWindowPosition {
+	int manual, x, y;
+	int dragging, swallow_up;
+	int grab_x, grab_y;
+} DailyWindowPosition;
+static DailyWindowPosition daily_position_, daily_info_position_;
+
+static void daily_drag_end(HWND window, DailyWindowPosition* position) {
+	position->dragging = 0;
+	if (GetCapture() == window) ReleaseCapture();
+}
+static int daily_drag_begin(HWND window, DailyWindowPosition* position,
+	int x, int y, RECT close) {
+	if (y < 4 || y >= 26 || daily_hit(close,x,y)) return 0;
+	POINT cursor;
+	RECT bounds;
+	if (!GetCursorPos(&cursor) || !GetWindowRect(window,&bounds)) return 0;
+	position->grab_x = cursor.x-bounds.left;
+	position->grab_y = cursor.y-bounds.top;
+	position->manual = 1;
+	position->dragging = position->swallow_up = 1;
+	POINT origin = {0,0};
+	ClientToScreen(game_,&origin);
+	position->x = bounds.left-origin.x;
+	position->y = bounds.top-origin.y;
+	SetCapture(window);
+	return 1;
+}
+static void daily_drag_poll(HWND window, DailyWindowPosition* position, POINT origin) {
+	if (!position->dragging) return;
+	if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
+		daily_drag_end(window,position);
+		return;
+	}
+	POINT cursor;
+	if (GetCursorPos(&cursor)) {
+		position->x = cursor.x-origin.x-position->grab_x;
+		position->y = cursor.y-origin.y-position->grab_y;
+	}
+}
+static void daily_constrain_position(DailyWindowPosition* position, POINT origin,
+	int client_width, int client_height, int width, int height, int* x, int* y) {
+	if (position->manual) {
+		*x = origin.x+position->x;
+		*y = origin.y+position->y;
+	}
+	int max_x = origin.x+client_width-width, max_y = origin.y+client_height-height;
+	if (*x > max_x) *x = max_x;
+	if (*y > max_y) *y = max_y;
+	if (*x < origin.x) *x = origin.x;
+	if (*y < origin.y) *y = origin.y;
+	/* Update the saved offset after clamping so the next drag starts at
+	 * the visible position after a game resize. */
+	if (position->manual && !position->dragging) {
+		position->x = *x-origin.x;
+		position->y = *y-origin.y;
+	}
+}
+
+/* Check actual Z-order rather than assuming ownership is sufficient. */
+static int daily_is_above_window(HWND above, HWND below) {
+	if (!above || !below || above == below) return 0;
+	HWND current = GetWindow(below,GW_HWNDPREV);
+	for (int i=0; current && i<512; ++i) {
+		if (current == above) return 1;
+		HWND next = GetWindow(current,GW_HWNDPREV);
+		if (next == current) break;
+		current = next;
+	}
+	return 0;
+}
+
 /* Item information is independent of the claim and uses the installed
  * itemInfo description. It never requests an item from the map-server. */
 #define DAILY_INFO_W 280
@@ -111,7 +185,10 @@ static HBITMAP daily_info_icon_;
 
 static void daily_info_close(void) {
 	daily_info_open_ = 0;
-	if (daily_info_window_) ShowWindow(daily_info_window_, SW_HIDE);
+	if (daily_info_window_) {
+		daily_drag_end(daily_info_window_,&daily_info_position_);
+		ShowWindow(daily_info_window_, SW_HIDE);
+	}
 	if (daily_info_icon_) DeleteObject(daily_info_icon_);
 	daily_info_icon_ = NULL;
 }
@@ -246,11 +323,21 @@ static LRESULT CALLBACK daily_info_window_proc(HWND window, UINT message, WPARAM
 	if (message == WM_MOUSEWHEEL) {
 		daily_info_scroll(-GET_WHEEL_DELTA_WPARAM(w)*36/WHEEL_DELTA); return 0;
 	}
-	if (message == WM_LBUTTONUP) {
+	if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP) {
 		RECT area; GetClientRect(window,&area);
 		if (!area.right || !area.bottom) return 0;
 		int x = (int)(short)LOWORD(l)*DAILY_INFO_W/area.right;
 		int y = (int)(short)HIWORD(l)*DAILY_INFO_H/area.bottom;
+		if (message == WM_LBUTTONDOWN) {
+			daily_info_position_.swallow_up = 0;
+			daily_drag_begin(window,&daily_info_position_,x,y,daily_info_close_rect());
+			return 0;
+		}
+		if (daily_info_position_.swallow_up) {
+			daily_info_position_.swallow_up = 0;
+			daily_drag_end(window,&daily_info_position_);
+			return 0;
+		}
 		if (daily_hit(daily_info_close_rect(),x,y)) daily_info_close();
 		else if (daily_hit(daily_info_up_rect(),x,y)) daily_info_scroll(-36);
 		else if (daily_hit(daily_info_down_rect(),x,y)) daily_info_scroll(36);
@@ -290,6 +377,7 @@ static void daily_info_update_window(void) {
 	ReleaseSRWLockShared(&daily_lock_);
 	if (!valid) { daily_info_close(); return; }
 	if (!IsWindowVisible(daily_window_)) {
+		daily_drag_end(daily_info_window_,&daily_info_position_);
 		if (IsWindowVisible(daily_info_window_)) ShowWindow(daily_info_window_,SW_HIDE);
 		return;
 	}
@@ -303,18 +391,29 @@ static void daily_info_update_window(void) {
 	 * it has to overlap part of the calendar. */
 	if (x+width > origin.x+client.right)
 		x = calendar.left-4-width >= origin.x ? calendar.left-4-width : origin.x+client.right-width;
-	if (x < origin.x) x = origin.x;
-	if (y+height > origin.y+client.bottom) y = origin.y+client.bottom-height;
-	if (y < origin.y) y = origin.y;
+	daily_drag_poll(daily_info_window_,&daily_info_position_,origin);
+	daily_constrain_position(&daily_info_position_,origin,client.right,client.bottom,width,height,&x,&y);
 	RECT current; GetWindowRect(daily_info_window_,&current);
 	if (!IsWindowVisible(daily_info_window_) || current.left != x || current.top != y ||
 		current.right-current.left != width || current.bottom-current.top != height) {
 		SetWindowPos(daily_info_window_,HWND_TOPMOST,x,y,width,height,
 			SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_SHOWWINDOW);
 		InvalidateRect(daily_info_window_,NULL,FALSE);
+	} else {
+		/* The calendar can be re-raised over this popup even when both
+		 * rectangles and WS_VISIBLE have not changed. Restore the actual
+		 * stacking after the calendar update, only in the game foreground. */
+		HWND foreground = GetForegroundWindow();
+		DWORD pid = 0;
+		if (foreground) GetWindowThreadProcessId(foreground,&pid);
+		int topmost = (GetWindowLongPtrA(daily_info_window_,GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+		if (pid == GetCurrentProcessId() &&
+			(!topmost || !daily_is_above_window(daily_info_window_,daily_window_) ||
+			 !daily_is_above_window(daily_info_window_,game_))) {
+			SetWindowPos(daily_info_window_,HWND_TOPMOST,0,0,0,0,
+				SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_NOSENDCHANGING);
+		}
 	}
-	/* The information popup is owned by the calendar; Win32 keeps it above
-	 * the calendar when the latter restores its Z-order over the game. */
 }
 
 static void daily_paint(HDC dc) {
@@ -523,13 +622,24 @@ static LRESULT CALLBACK daily_window_proc(HWND window, UINT message, WPARAM w, L
 		return 0;
 	}
 	if (message == WM_CLOSE || (message == WM_KEYDOWN && w == VK_ESCAPE)) {
+		daily_drag_end(window,&daily_position_);
 		daily_info_close(); daily_hide(); ShowWindow(window, SW_HIDE); return 0;
 	}
-	if (message == WM_LBUTTONUP || message == WM_RBUTTONUP) {
+	if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_RBUTTONUP) {
 		RECT area; GetClientRect(window, &area);
 		if (!area.right || !area.bottom) return 0;
 		int x = (int)(short)LOWORD(l) * DAILY_W / area.right;
 		int y = (int)(short)HIWORD(l) * DAILY_H / area.bottom;
+		if (message == WM_LBUTTONDOWN) {
+			daily_position_.swallow_up = 0;
+			daily_drag_begin(window,&daily_position_,x,y,daily_close_rect());
+			return 0;
+		}
+		if (message == WM_LBUTTONUP && daily_position_.swallow_up) {
+			daily_position_.swallow_up = 0;
+			daily_drag_end(window,&daily_position_);
+			return 0;
+		}
 		if (message == WM_LBUTTONUP && daily_hit(daily_close_rect(),x,y)) {
 			daily_info_close(); daily_hide(); ShowWindow(window, SW_HIDE); return 0;
 		}
@@ -576,14 +686,7 @@ static LRESULT CALLBACK daily_window_proc(HWND window, UINT message, WPARAM w, L
  * raise its DirectDraw window without changing the popup's rectangle or
  * WS_VISIBLE flag. Walk upward from the owner to check actual Z-order. */
 static int daily_is_above_game(void) {
-	HWND current = GetWindow(game_, GW_HWNDPREV);
-	for (int i = 0; current && i < 512; ++i) {
-		if (current == daily_window_) return 1;
-		HWND next = GetWindow(current, GW_HWNDPREV);
-		if (next == current) break;
-		current = next;
-	}
-	return 0;
+	return daily_is_above_window(daily_window_,game_);
 }
 
 static void daily_update_window(void) {
@@ -600,6 +703,7 @@ static void daily_update_window(void) {
 	int visible = IsWindowVisible(daily_window_);
 	if (!hro_daily_should_show(&daily_visibility_, requested, owner_ready, visible,
 		focus, (uint32_t)GetTickCount())) {
+		daily_drag_end(daily_window_,&daily_position_);
 		if (visible) ShowWindow(daily_window_, SW_HIDE);
 		return;
 	}
@@ -609,10 +713,13 @@ static void daily_update_window(void) {
 	int height = width * DAILY_H / DAILY_W;
 	if (height > client.bottom - 12) { height = client.bottom - 12; width = height * DAILY_W / DAILY_H; }
 	if (width < 240 || height < 180) {
+		daily_drag_end(daily_window_,&daily_position_);
 		if (visible) ShowWindow(daily_window_, SW_HIDE);
 		return;
 	}
 	int x = origin.x+(client.right-width)/2, y = origin.y+(client.bottom-height)/2;
+	daily_drag_poll(daily_window_,&daily_position_,origin);
+	daily_constrain_position(&daily_position_,origin,client.right,client.bottom,width,height,&x,&y);
 	RECT current; GetWindowRect(daily_window_, &current);
 	if (!visible || current.left != x || current.top != y ||
 		current.right-current.left != width || current.bottom-current.top != height) {
@@ -629,8 +736,13 @@ static void daily_update_window(void) {
 		int game_foreground = foreground == game_ ||
 			(foreground && GetAncestor(foreground, GA_ROOT) == game_);
 		int topmost = (GetWindowLongPtrA(daily_window_, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+		/* Do not continuously raise the calendar over a visible description.
+		 * Restore the calendar if it actually falls behind the game; the
+		 * item popup's subsequent tick restores the group's stacking. */
+		int detail_visible = daily_info_open_ && IsWindowVisible(daily_info_window_);
+		int continuous_raise = game_foreground && !detail_visible;
 		if (hro_daily_should_raise(requested, owner_ready, visible, focus,
-			game_foreground, game_foreground || daily_is_above_game(), topmost)) {
+			continuous_raise, continuous_raise || daily_is_above_game(), topmost)) {
 			SetWindowPos(daily_window_, HWND_TOPMOST, 0, 0, 0, 0,
 				SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
 				SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
