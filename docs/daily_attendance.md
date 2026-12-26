@@ -34,6 +34,11 @@ not call the stock Attendance window or open during login.
   packet; the server explicitly rejects custom obfuscated configurations.
   This does not replay packets or type a chat command. Future client builds
   need compatibility testing.
+- The Attendance popup uses the same layered/topmost rendering approach as
+  the existing albums and recipe book, without stealing the game's focus.
+  Transient foreground loss does not hide it; a verified switch to another
+  app hides it after 250 ms. Closing it manually remains distinct from hiding
+  during Alt-Tab. Duplicate catalogue serials are ignored.
 - A claim response never reopens a closed window. Timeout/reload/day rollover
   requires reopening with the native button, rather than retrying blindly.
 - Existing stock packet filtering is unchanged; the daily parser independently
@@ -70,8 +75,11 @@ or account ID is sent with the native claim.
 - Reload YAML while open: claim rejected, reopen for fresh catalogue.
 - Test 28, 29, 30 and 31 configured consecutive days; short months disable
   out-of-month slots, February leap-year handling is server-authoritative.
+- Leave the window open for at least 30 seconds; move/click inside it and
+  back in the game. Check that the popup does not flicker or steal focus.
 - Test warp/death/NPC interaction, switching characters, minimizing,
-  alt-tab and small windowed game resolution.
+  alt-tab and small windowed game resolution. After pressing X, Alt-Tab back
+  to the game and confirm it stays closed until the menu button is pressed.
 - Smoke-test existing fishing, card, cooking and storage features.
 - Confirm the DLL build and test in the actual 20250604 client; portable
   parser tests alone cannot prove Win32 rendering or packet-hook behavior.

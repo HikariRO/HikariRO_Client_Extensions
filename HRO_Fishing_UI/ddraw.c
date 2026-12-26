@@ -3226,10 +3226,13 @@ static DWORD WINAPI hud_thread(void* unused) {
 	daily_class.hCursor = LoadCursor(NULL, IDC_ARROW);
 	daily_class.lpszClassName = "HRODailyAttendance";
 	RegisterClassA(&daily_class);
-	daily_window_ = CreateWindowExA(WS_EX_TOOLWINDOW, daily_class.lpszClassName,
-		"Daily Attendance", WS_POPUP, 0, 0, DAILY_W, DAILY_H,
+	daily_window_ = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+		daily_class.lpszClassName, "Daily Attendance", WS_POPUP, 0, 0, DAILY_W, DAILY_H,
 		game_, NULL, daily_class.hInstance, NULL);
-	if (daily_window_) SetTimer(daily_window_, 1, 120, NULL);
+	if (daily_window_) {
+		SetLayeredWindowAttributes(daily_window_, 0, 255, LWA_ALPHA);
+		SetTimer(daily_window_, 1, 120, NULL);
+	}
 	MSG message;
 	for (;;) {
 		while (PeekMessageA(&message, NULL, 0, 0, PM_REMOVE)) {

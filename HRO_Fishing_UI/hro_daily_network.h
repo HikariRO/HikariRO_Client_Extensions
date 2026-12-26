@@ -24,6 +24,14 @@ static void daily_record(void* context, const char* record) {
 	if (record[0] == 'B') {
 		daily_staging_valid_ = hro_daily_begin(&daily_staging_, payload);
 		daily_staging_socket_ = socket;
+		/* An already published serial may be observed again by receive hooks.
+		 * It is not a new button request and must not reopen an explicitly
+		 * closed window or reset the last claim result. */
+		if (daily_staging_valid_ && socket == daily_socket_ &&
+			daily_staging_.serial == daily_current_.serial) {
+			daily_staging_valid_ = 0;
+			return;
+		}
 		if (daily_staging_valid_) {
 			/* Do not leave an old claim button enabled while a fresh catalogue
 			 * is in flight. Open only when its final record is validated. */

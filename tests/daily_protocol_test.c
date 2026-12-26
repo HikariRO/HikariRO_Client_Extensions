@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../HRO_Fishing_UI/hro_daily_protocol.h"
+#include "../HRO_Fishing_UI/hro_daily_visibility.h"
 
 static HroDailyCatalog catalog;
 static int opened, records;
@@ -19,7 +20,34 @@ static size_t packet(unsigned char* bytes, const char* payload) {
 	snprintf((char*)bytes+4,length-4,HRO_DAILY_MARKER "%s;",payload);
 	return length;
 }
+static void test_visibility(void) {
+	HroDailyVisibility state = {0};
+	/* Login/explicit close cannot be reopened by a focus transition. */
+	assert(!hro_daily_should_show(&state,0,1,0,HRO_DAILY_FOCUS_GAME,1));
+	assert(hro_daily_should_show(&state,1,1,0,HRO_DAILY_FOCUS_GAME,2));
+	/* DirectDraw/Windows temporarily drops the HWND; keep the window. */
+	assert(hro_daily_should_show(&state,1,1,1,HRO_DAILY_FOCUS_UNKNOWN,33));
+	assert(hro_daily_should_show(&state,1,1,1,HRO_DAILY_FOCUS_OTHER,66));
+	assert(hro_daily_should_show(&state,1,1,1,HRO_DAILY_FOCUS_GAME,99));
+	/* A genuine Alt-Tab hides the window once, only after the grace period. */
+	assert(hro_daily_should_show(&state,1,1,1,HRO_DAILY_FOCUS_OTHER,100));
+	assert(hro_daily_should_show(&state,1,1,1,HRO_DAILY_FOCUS_OTHER,349));
+	assert(!hro_daily_should_show(&state,1,1,1,HRO_DAILY_FOCUS_OTHER,350));
+	assert(!hro_daily_should_show(&state,1,1,0,HRO_DAILY_FOCUS_UNKNOWN,351));
+	assert(hro_daily_should_show(&state,1,1,0,HRO_DAILY_FOCUS_GAME,400));
+	/* Minimize/close is immediate, no show while external or unknown. */
+	assert(!hro_daily_should_show(&state,1,0,1,HRO_DAILY_FOCUS_GAME,401));
+	assert(!hro_daily_should_show(&state,0,1,1,HRO_DAILY_FOCUS_GAME,402));
+	assert(!hro_daily_should_show(&state,0,1,0,HRO_DAILY_FOCUS_GAME,403));
+	assert(!hro_daily_should_show(&state,1,1,0,HRO_DAILY_FOCUS_OTHER,404));
+	/* Windows tick counter wrap does not invalidate the grace duration. */
+	assert(hro_daily_should_show(&state,1,1,1,HRO_DAILY_FOCUS_OTHER,UINT32_MAX-99u));
+	assert(hro_daily_should_show(&state,1,1,1,HRO_DAILY_FOCUS_OTHER,149u));
+	assert(!hro_daily_should_show(&state,1,1,1,HRO_DAILY_FOCUS_OTHER,150u));
+	puts("PASS: focus transitions, Alt-Tab, minimizing, explicit close and timer wrap");
+}
 int main(void) {
+	test_visibility();
 	assert(hro_daily_valid_date(20280229));
 	assert(!hro_daily_valid_date(20270229));
 	assert(!hro_daily_valid_date(20270431));

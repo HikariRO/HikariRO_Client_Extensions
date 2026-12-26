@@ -1,5 +1,8 @@
 #ifndef HRO_DAILY_UI_H
 #define HRO_DAILY_UI_H
+#include "hro_daily_visibility.h"
+
+static HroDailyVisibility daily_visibility_;
 
 #define DAILY_W 640
 #define DAILY_H 472
@@ -183,6 +186,9 @@ static void daily_paint(HDC dc) {
 }
 
 static LRESULT CALLBACK daily_window_proc(HWND window, UINT message, WPARAM w, LPARAM l) {
+	/* Deliver mouse clicks without activating this popup or taking focus
+	 * away from the DirectDraw game. */
+	if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
 	if (message == WM_TIMER) {
 		if (IsWindowVisible(window)) InvalidateRect(window, NULL, FALSE);
 		return 0;
@@ -233,25 +239,38 @@ static LRESULT CALLBACK daily_window_proc(HWND window, UINT message, WPARAM w, L
 
 static void daily_update_window(void) {
 	if (!daily_window_) return;
-	/* Unlike the initial dialogue, this is a game-owned overlay, not a
-	 * desktop-wide always-on-top window. Hide when a different app has focus. */
+	/* The requested/open state belongs exclusively to the server catalogue
+	 * and user close. Foreground transitions only affect presentation. */
 	HWND foreground = GetForegroundWindow();
 	DWORD pid = 0;
 	if (foreground) GetWindowThreadProcessId(foreground, &pid);
-	if (!daily_is_open() || !IsWindowVisible(game_) || IsIconic(game_) || pid != GetCurrentProcessId()) {
-		ShowWindow(daily_window_, SW_HIDE); return;
+	enum HroDailyFocus focus = !pid ? HRO_DAILY_FOCUS_UNKNOWN :
+		pid == GetCurrentProcessId() ? HRO_DAILY_FOCUS_GAME : HRO_DAILY_FOCUS_OTHER;
+	int requested = daily_is_open();
+	int owner_ready = IsWindow(game_) && IsWindowVisible(game_) && !IsIconic(game_);
+	int visible = IsWindowVisible(daily_window_);
+	if (!hro_daily_should_show(&daily_visibility_, requested, owner_ready, visible,
+		focus, (uint32_t)GetTickCount())) {
+		if (visible) ShowWindow(daily_window_, SW_HIDE);
+		return;
 	}
 	RECT client; POINT origin = {0,0};
 	GetClientRect(game_, &client); ClientToScreen(game_, &origin);
 	int width = client.right - 12 < DAILY_W ? client.right - 12 : DAILY_W;
 	int height = width * DAILY_H / DAILY_W;
 	if (height > client.bottom - 12) { height = client.bottom - 12; width = height * DAILY_W / DAILY_H; }
-	if (width < 240 || height < 180) { ShowWindow(daily_window_, SW_HIDE); return; }
+	if (width < 240 || height < 180) {
+		if (visible) ShowWindow(daily_window_, SW_HIDE);
+		return;
+	}
 	int x = origin.x+(client.right-width)/2, y = origin.y+(client.bottom-height)/2;
 	RECT current; GetWindowRect(daily_window_, &current);
-	if (!IsWindowVisible(daily_window_) || current.left != x || current.top != y ||
+	if (!visible || current.left != x || current.top != y ||
 		current.right-current.left != width || current.bottom-current.top != height) {
-		SetWindowPos(daily_window_, HWND_TOP, x, y, width, height, SWP_NOACTIVATE|SWP_SHOWWINDOW);
+		/* Match the proven layered Fishing/Album/Recipe Book presentation:
+		 * place above the game without activating/reordering the owner. */
+		SetWindowPos(daily_window_, HWND_TOPMOST, x, y, width, height,
+			SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
 		InvalidateRect(daily_window_, NULL, FALSE);
 	}
 }
