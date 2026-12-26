@@ -3233,6 +3233,18 @@ static DWORD WINAPI hud_thread(void* unused) {
 		SetLayeredWindowAttributes(daily_window_, 0, 255, LWA_ALPHA);
 		SetTimer(daily_window_, 1, 120, NULL);
 	}
+	WNDCLASSA info_class = {0};
+	info_class.lpfnWndProc = daily_info_window_proc;
+	info_class.hInstance = wc.hInstance;
+	info_class.hCursor = LoadCursor(NULL, IDC_ARROW);
+	info_class.lpszClassName = "HRODailyItemInformation";
+	RegisterClassA(&info_class);
+	if (daily_window_) {
+		daily_info_window_ = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOPMOST,
+			info_class.lpszClassName, "Item Information", WS_POPUP, 0, 0, DAILY_INFO_W, DAILY_INFO_H,
+			daily_window_, NULL, info_class.hInstance, NULL);
+		if (daily_info_window_) SetLayeredWindowAttributes(daily_info_window_, 0, 255, LWA_ALPHA);
+	}
 	MSG message;
 	for (;;) {
 		while (PeekMessageA(&message, NULL, 0, 0, PM_REMOVE)) {
@@ -3316,6 +3328,7 @@ static DWORD WINAPI hud_thread(void* unused) {
 			}
 		} else ShowWindow(cooking_book_, SW_HIDE);
 		daily_update_window();
+		daily_info_update_window();
 		Sleep(33);
 	}
 }
