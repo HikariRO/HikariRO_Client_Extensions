@@ -1,0 +1,100 @@
+name: Audit original Attendance DLL artifacts
+on:
+  push:
+    branches:
+      - hro_daily_rewards_security_audit
+    paths:
+      - .github/workflows/audit-attendance-artifacts.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  defender:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch flagged artifact from original run
+        uses: actions/download-artifact@v4
+        with:
+          name: HikariRO-Attendance-ddraw-x86
+          run-id: 52020342865
+          github-token: ${{ github.token }}
+          path: audit/new
+      - name: Fetch previous artifact from original run
+        uses: actions/download-artifact@v4
+        with:
+          name: HikariRO-Attendance-ddraw-x86
+          run-id: 51983108027
+          github-token: ${{ github.token }}
+          path: audit/previous
+      - name: Verify identical DLL hashes
+        shell: pwsh
+        run: |
+          $expected = @{
+            "audit/new/ddraw.dll" = "c7beb640f8a8bfe399b4ade968edf016ca6e5c0299d6f5526a2483ef5fa694f5"
+            "audit/previous/ddraw.dll" = "fa9b09cbac9e3275d62c5e89c510320d3f8f9eee2db16758791c8f9d830e9a73"
+          }
+          foreach ($file in $expected.Keys) {
+            $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "$file SHA256 $actual"
+            if ($actual -ne $expected[$file]) { throw "Unexpected binary hash" }
+            Get-AuthenticodeSignature -FilePath $file | Select-Object Status,StatusMessage | Format-List
+          }
+      - name: Inspect Defender status and scan without executing the DLLs
+        shell: pwsh
+        run: |
+          $status = Get-MpComputerStatus
+          $status | Select-Object AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, AMEngineVersion, AntivirusSignatureVersion, AntivirusSignatureLastUpdated | Format-List
+          if (-not $status.AMServiceEnabled -or -not $status.AntivirusEnabled) {
+            throw "Defender service or antivirus is not available on this runner. No scan verdict."
+          }
+          $scanner = Join-Path $env:ProgramFiles "Windows Defender\MpCmdRun.exe"
+          if (-not (Test-Path $scanner)) { throw "Defender command-line scanner missing." }
+          & $scanner -SignatureUpdate
+          $updateResult = $LASTEXITCODE
+          Write-Host "Defender signature update exit: $updateResult"
+          Get-MpComputerStatus | Select-Object AMEngineVersion,AntivirusSignatureVersion,AntivirusSignatureLastUpdated | Format-List
+          $failed = $false
+          foreach ($file in @("audit/previous/ddraw.dll","audit/new/ddraw.dll")) {
+            $absolute = (Resolve-Path -LiteralPath $file).Path
+            Write-Host "Scanning $file"
+            & $scanner -Scan -ScanType 3 -File $absolute -DisableRemediation
+            $scanResult = $LASTEXITCODE
+            Write-Host "Defender scan exit for $file : $scanResult"
+            if ($scanResult -ne 0) { $failed = $true }
+          }
+          if ($failed) { throw "At least one Defender scan reported a detection or error; review output." }
+  clamav:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Fetch flagged artifact from original run
+        uses: actions/download-artifact@v4
+        with:
+          name: HikariRO-Attendance-ddraw-x86
+          run-id: 52020342865
+          github-token: ${{ github.token }}
+          path: audit/new
+      - name: Fetch previous artifact from original run
+        uses: actions/download-artifact@v4
+        with:
+          name: HikariRO-Attendance-ddraw-x86
+          run-id: 51983108027
+          github-token: ${{ github.token }}
+          path: audit/previous
+      - name: Verify identical DLL hashes
+        shell: bash
+        run: |
+          printf '%s\n' 'c7beb640f8a8bfe399b4ade968edf016ca6e5c0299d6f5526a2483ef5fa694f5  audit/new/ddraw.dll' 'fa9b09cbac9e3275d62c5e89c510320d3f8f9eee2db16758791c8f9d830e9a73  audit/previous/ddraw.dll' | sha256sum --check
+      - name: Install official distribution ClamAV and update signatures
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clamav clamav-freshclam
+          sudo systemctl stop clamav-freshclam.service || true
+          sudo freshclam --stdout
+          clamscan --version
+      - name: Scan original DLLs without executing or uploading them
+        shell: bash
+        run: clamscan --official-db-only=yes audit/previous/ddraw.dll audit/new/ddraw.dll
