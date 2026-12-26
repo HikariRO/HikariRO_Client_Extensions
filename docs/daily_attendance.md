@@ -22,7 +22,11 @@ The original Attendance Check menu button requests UI type 5 in packet
 0x0A68. The emulator exclusively owns the monthly configuration and sends
 the catalogue as private 0x008e messages. The DLL opens a separate owned
 Win32 window only after a complete catalogue (1–31 entries) arrives. It does
-not call the stock Attendance window or open during login.
+not call the stock Attendance window or open during login. The 526x384
+base layout uses compact pale-blue beveled controls, an eight-column grid
+and classic small game typography; it adapts to a smaller game window.
+Once its icons are loaded, it repaints only on catalogue/claim changes,
+selection, resize or normal Windows repaint requests.
 
 - Existing official slot BMPs `check_attendance/bt_slot_a.bmp` and
   `bt_slot_b.bmp` are loaded from loose data or the client's DATA.ini GRFs.
@@ -71,7 +75,8 @@ or account ID is sent with the native claim.
 
 - Login/relog: no window opens; optional chat reminder only.
 - Original menu icon: all configured rewards show, with actual item icons,
-  names, quantities and status; reopen after close.
+  names, quantities and status; reopen after close. Test all 31 cells and
+  the compact Claim/Close hit areas, including scaled-down game windows.
 - Claim once, click repeatedly, change characters: exactly one account reward
   per server day; count persists across server restart.
 - Full inventory/weight: no reward or progress consumed; retry when free.

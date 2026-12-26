@@ -4,14 +4,16 @@
 
 static HroDailyVisibility daily_visibility_;
 
-#define DAILY_W 640
-#define DAILY_H 472
+#define DAILY_W 526
+#define DAILY_H 384
 static HBITMAP daily_icons_[HRO_DAILY_MAX], daily_slots_[2];
 static uint32_t daily_icon_ids_[HRO_DAILY_MAX];
 static char daily_icon_resources_[HRO_DAILY_MAX][64];
 static int daily_icon_attempted_[HRO_DAILY_MAX], daily_slots_attempted_;
 static int daily_selected_ = -1;
 static unsigned long daily_painted_generation_;
+static uint32_t daily_painted_claimed_, daily_painted_can_claim_;
+static int daily_painted_pending_, daily_painted_result_;
 
 static HBITMAP daily_load_slot(const char* filename) {
 	char path[160];
@@ -52,10 +54,47 @@ static void daily_text(HDC dc, RECT rect, const char* text, COLORREF color, UINT
 	DrawTextA(dc, text, -1, &rect, flags | DT_NOPREFIX);
 }
 
+/* Compact, classic game-window chrome. These are HikariRO's custom
+ * layout/colors; official slot and item textures are loaded separately. */
+static void daily_edges(HDC dc, RECT box, COLORREF light, COLORREF dark) {
+	RECT top = {box.left, box.top, box.right, box.top+1};
+	RECT left = {box.left, box.top+1, box.left+1, box.bottom};
+	RECT bottom = {box.left+1, box.bottom-1, box.right, box.bottom};
+	RECT right = {box.right-1, box.top+1, box.right, box.bottom};
+	fill_color(dc, top, light); fill_color(dc, left, light);
+	fill_color(dc, right, dark); fill_color(dc, bottom, dark);
+}
+static void daily_bevel(HDC dc, RECT box, COLORREF face, COLORREF light, COLORREF dark) {
+	fill_color(dc, box, face);
+	daily_edges(dc, box, light, dark);
+}
+static void daily_gradient(HDC dc, RECT box, COLORREF top, COLORREF bottom) {
+	int h = box.bottom-box.top;
+	for (int y=0; y<h; ++y) {
+		int d = h > 1 ? h-1 : 1;
+		COLORREF shade = RGB(
+			(GetRValue(top)*(d-y)+GetRValue(bottom)*y)/d,
+			(GetGValue(top)*(d-y)+GetGValue(bottom)*y)/d,
+			(GetBValue(top)*(d-y)+GetBValue(bottom)*y)/d);
+		RECT line = {box.left, box.top+y, box.right, box.top+y+1};
+		fill_color(dc, line, shade);
+	}
+}
 static RECT daily_cell(int index) {
-	int x = 20 + (index % 8) * 75, y = 93 + (index / 8) * 72;
-	RECT rect = {x, y, x + 69, y + 66};
+	int x = 16 + (index % 8) * 62, y = 74 + (index / 8) * 57;
+	RECT rect = {x, y, x + 58, y + 54};
 	return rect;
+}
+static RECT daily_close_rect(void) {
+	RECT rect = {500, 5, 518, 22};
+	return rect;
+}
+static RECT daily_claim_rect(void) {
+	RECT rect = {367, 339, 509, 367};
+	return rect;
+}
+static int daily_hit(RECT rect, int x, int y) {
+	return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
 }
 
 static void daily_paint(HDC dc) {
@@ -99,73 +138,111 @@ static void daily_paint(HDC dc) {
 		}
 	}
 
-	const COLORREF ink = RGB(26, 47, 67), muted = RGB(85, 106, 122);
+	const COLORREF ink = RGB(36, 45, 59), muted = RGB(102, 111, 125);
+	const COLORREF light = RGB(255,255,255), shadow = RGB(125,144,167);
+	const COLORREF blue = RGB(46,81,124);
 	RECT panel = {0, 0, DAILY_W, DAILY_H};
-	fill_color(dc, panel, RGB(21, 43, 62));
-	RECT body = {8, 8, DAILY_W - 8, DAILY_H - 8};
-	fill_round(dc, body, 10, RGB(239, 244, 249));
-	RECT header = {8, 8, DAILY_W - 8, 54};
-	fill_round(dc, header, 10, RGB(37, 68, 96));
+	daily_bevel(dc, panel, RGB(180,198,219), RGB(245,249,255), RGB(66,86,113));
+	RECT frame = {2,2,DAILY_W-2,DAILY_H-2};
+	daily_bevel(dc, frame, RGB(223,233,246), light, shadow);
+	RECT header = {4,4,DAILY_W-4,26};
+	daily_gradient(dc, header, RGB(222,237,251), RGB(144,179,214));
+	daily_edges(dc, header, RGB(249,252,255), RGB(90,119,155));
+	RECT body = {7,29,DAILY_W-7,DAILY_H-7};
+	daily_bevel(dc, body, RGB(244,246,250), RGB(120,146,178), light);
 	SetBkMode(dc, TRANSPARENT);
-	HFONT heading = CreateFontA(-21,0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
-		CLEARTYPE_QUALITY,DEFAULT_PITCH,"Segoe UI");
-	HFONT normal = CreateFontA(-14,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
-		CLEARTYPE_QUALITY,DEFAULT_PITCH,"Segoe UI");
-	HFONT small = CreateFontA(-12,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
-		CLEARTYPE_QUALITY,DEFAULT_PITCH,"Segoe UI");
+
+	/* Crisp, small Windows game typography rather than a modern app shell. */
+	HFONT heading = CreateFontA(-13,0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
+		NONANTIALIASED_QUALITY,DEFAULT_PITCH,"Tahoma");
+	HFONT normal = CreateFontA(-12,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
+		NONANTIALIASED_QUALITY,DEFAULT_PITCH,"Tahoma");
+	HFONT small = CreateFontA(-11,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
+		NONANTIALIASED_QUALITY,DEFAULT_PITCH,"Tahoma");
 	HFONT previous = (HFONT)SelectObject(dc, heading);
-	RECT title = {24, 12, 580, 50};
-	daily_text(dc, title, "HikariRO  |  Daily Attendance", RGB(255,255,255), DT_LEFT|DT_VCENTER|DT_SINGLELINE);
-	SelectObject(dc, normal);
-	RECT close = {590, 16, 620, 44};
-	fill_round(dc, close, 5, RGB(68,98,124));
-	daily_text(dc, close, "X", RGB(255,255,255), DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+	RECT title = {12,5,490,24};
+	daily_text(dc, title, "Daily Attendance", RGB(34,59,94), DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+	SelectObject(dc, small);
+	RECT close = daily_close_rect();
+	daily_gradient(dc, close, RGB(255,255,255), RGB(191,213,233));
+	daily_edges(dc, close, light, RGB(91,115,146));
+	daily_text(dc, close, "x", blue, DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+
 	char line[160];
-	wsprintfA(line, "%04u-%02u   |   Ends %04u-%02u-%02u", view.date/10000, view.date/100%100,
-		view.end/10000, view.end/100%100, view.end%100);
-	RECT date = {22, 57, 392, 82};
-	daily_text(dc, date, line, ink, DT_LEFT|DT_VCENTER|DT_SINGLELINE);
-	wsprintfA(line, "%u / %u collected", view.claimed, view.eligible);
-	RECT progress = {396, 57, 618, 75};
-	daily_text(dc, progress, line, ink, DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
-	RECT track = {438, 78, 618, 84};
-	fill_round(dc, track, 3, RGB(201,215,226));
+	static const char* months[] = {"January","February","March","April","May","June",
+		"July","August","September","October","November","December"};
+	unsigned month = view.date/100%100;
+	SelectObject(dc, heading);
+	wsprintfA(line, "%s %04u", month >= 1 && month <= 12 ? months[month-1] : "",
+		view.date/10000);
+	RECT date = {16,32,300,49};
+	daily_text(dc, date, line, blue, DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+	SelectObject(dc, small);
+	wsprintfA(line, "Ends %04u-%02u-%02u",view.end/10000,view.end/100%100,view.end%100);
+	RECT period = {16,49,300,63};
+	daily_text(dc, period, line, muted, DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+	wsprintfA(line, "Collected  %u / %u", view.claimed, view.eligible);
+	RECT progress = {316,32,504,48};
+	daily_text(dc, progress, line, blue, DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
+	RECT track = {342,51,504,61};
+	daily_bevel(dc, track, RGB(212,224,237), RGB(127,149,174), light);
 	if (view.eligible && view.claimed) {
-		track.right = track.left + (180 * (int)view.claimed / (int)view.eligible);
-		fill_round(dc, track, 3, RGB(55,139,112));
+		RECT bar = {344,53,344+158*(int)view.claimed/(int)view.eligible,59};
+		if (bar.right > bar.left)
+			daily_gradient(dc,bar,RGB(167,209,187),RGB(73,146,119));
 	}
 
+	RECT grid = {11,69,DAILY_W-11,303};
+	daily_bevel(dc, grid, RGB(216,228,241), RGB(137,160,186), light);
 	for (int i = 0; i < (int)view.total; ++i) {
 		RECT cell = daily_cell(i);
 		int claimed = i < (int)view.claimed;
 		int unavailable = i >= (int)view.eligible;
 		int next = i == (int)view.claimed && view.can_claim;
-		COLORREF outline = i == daily_selected_ ? RGB(37,103,158) : claimed ? RGB(72,148,121) :
-			next ? RGB(57,118,180) : RGB(186,201,212);
-		fill_round(dc, cell, 7, outline);
-		RECT inner = {cell.left+2, cell.top+2, cell.right-2, cell.bottom-2};
-		fill_round(dc, inner, 5, unavailable ? RGB(215,221,226) : claimed ? RGB(221,241,231) :
-			next ? RGB(218,234,248) : RGB(251,252,253));
-		RECT artwork = {cell.left+16,cell.top+15,cell.right-16,cell.top+47};
-		daily_bitmap(dc, daily_slots_[next ? 1 : 0], artwork, 0);
-		if (daily_icons_[i]) daily_bitmap(dc, daily_icons_[i], artwork, 1);
-		else if (daily_icon_attempted_[i]) daily_text(dc, artwork, "?", muted, DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+		int selected = i == daily_selected_;
+		COLORREF outline = selected ? RGB(153,115,57) : next ? RGB(67,109,160) :
+			claimed ? RGB(110,157,129) : RGB(149,164,183);
+		COLORREF face = unavailable ? RGB(225,229,234) : claimed ? RGB(225,241,231) :
+			next ? RGB(255,249,219) : RGB(250,250,247);
+		fill_color(dc,cell,outline);
+		RECT inner = {cell.left+1,cell.top+1,cell.right-1,cell.bottom-1};
+		daily_bevel(dc, inner, face, RGB(255,255,255), RGB(203,210,218));
+
 		SelectObject(dc, small);
 		wsprintfA(line, "Day %d", i+1);
-		RECT label = {cell.left+2,cell.top+1,cell.right-2,cell.top+16};
-		daily_text(dc, label, line, ink, DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+		RECT label = {cell.left+2,cell.top+1,cell.right-2,cell.top+14};
+		daily_text(dc,label,line,ink,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+
+		/* Keep inventory images at their original resolution, over the
+		 * existing attendance slot texture. Missing graphics stay explicit. */
+		RECT artwork = {cell.left+12,cell.top+14,cell.right-12,cell.top+41};
+		daily_bitmap(dc, daily_slots_[next ? 1 : 0], artwork, 0);
+		if (daily_icons_[i]) daily_bitmap(dc, daily_icons_[i], artwork, 1);
+		else if (daily_icon_attempted_[i])
+			daily_text(dc, artwork, "?", muted, DT_CENTER|DT_VCENTER|DT_SINGLELINE);
 		wsprintfA(line, "x%u", view.rewards[i].amount);
-		RECT qty = {cell.left+2,cell.top+35,cell.right-4,cell.top+49};
-		daily_text(dc, qty, line, ink, DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
-		RECT state = {cell.left+2,cell.bottom-15,cell.right-2,cell.bottom-1};
-		daily_text(dc, state, unavailable?"N/A":claimed?"CLAIMED":next?"AVAILABLE":"LOCKED",
-			unavailable?muted:claimed?RGB(31,111,76):next?RGB(32,94,152):muted, DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+		SIZE qty_size = {0,0};
+		GetTextExtentPoint32A(dc,line,lstrlenA(line),&qty_size);
+		int qty_left = cell.right-3-qty_size.cx-1;
+		if (qty_left < cell.left+2) qty_left = cell.left+2;
+		RECT qty = {qty_left,cell.top+28,cell.right-3,cell.top+41};
+		SetBkColor(dc,face);
+		SetBkMode(dc,OPAQUE);
+		daily_text(dc,qty,line,ink,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
+		SetBkMode(dc,TRANSPARENT);
+		RECT state = {cell.left+2,cell.top+41,cell.right-2,cell.bottom-1};
+		daily_text(dc,state,unavailable?"N/A":claimed?"Claimed":next?"Ready":"Locked",
+			unavailable?muted:claimed?RGB(49,113,73):next?RGB(134,88,27):muted,
+			DT_CENTER|DT_VCENTER|DT_SINGLELINE);
 	}
+
 	SelectObject(dc, normal);
+	RECT detail = {11,308,DAILY_W-11,330};
+	daily_bevel(dc, detail, RGB(253,253,250), RGB(163,180,201), light);
 	if (daily_selected_ >= 0 && daily_selected_ < (int)view.total) {
 		const HroDailyReward* selected = &view.rewards[daily_selected_];
 		wsprintfA(line, "Day %d: %s  x%u", daily_selected_ + 1, selected->name, selected->amount);
-		RECT name = {22, 382, 618, 405};
+		RECT name = {17,309,DAILY_W-17,329};
 		daily_text(dc, name, line, ink, DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
 	}
 	const char* status = pending ? "Collecting your reward..." :
@@ -176,13 +253,45 @@ static void daily_paint(HDC dc) {
 		result == 5 ? "No confirmation. Reopen Attendance Check." :
 		view.claimed >= view.eligible ? "All available rewards collected!" :
 		view.can_claim ? "One reward per account per day." : "Today's reward has already been collected.";
-	RECT status_box = {22,410,402,451};
-	daily_text(dc, status_box, status, result == 1 ? RGB(31,111,76) : ink, DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
-	RECT claim = {414,411,618,451};
-	fill_round(dc, claim, 7, view.can_claim && !pending ? RGB(42,104,161) : RGB(160,177,192));
-	daily_text(dc, claim, pending?"Please wait...":"Claim Reward", RGB(255,255,255), DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+	RECT status_box = {16,339,357,367};
+	SelectObject(dc, small);
+	daily_text(dc,status_box,status,result == 1 ? RGB(42,112,74) : ink,
+		DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+
+	RECT claim = daily_claim_rect();
+	int enabled = view.can_claim && !pending;
+	daily_gradient(dc, claim, enabled ? RGB(252,254,255) : RGB(237,239,242),
+		enabled ? RGB(167,199,230) : RGB(200,206,214));
+	daily_edges(dc, claim, light, enabled ? RGB(79,110,153) : RGB(151,160,173));
+	RECT inset = {claim.left+1,claim.top+1,claim.right-1,claim.bottom-1};
+	daily_edges(dc, inset, enabled ? RGB(234,244,253) : RGB(244,246,248),
+		enabled ? RGB(147,175,207) : RGB(210,215,223));
+	SelectObject(dc, heading);
+	daily_text(dc,claim,pending?"Please wait...":"Claim Reward",enabled ? blue : muted,
+		DT_CENTER|DT_VCENTER|DT_SINGLELINE);
 	SelectObject(dc, previous);
 	DeleteObject(heading); DeleteObject(normal); DeleteObject(small);
+	daily_painted_claimed_ = view.claimed;
+	daily_painted_can_claim_ = view.can_claim;
+	daily_painted_pending_ = pending;
+	daily_painted_result_ = result;
+}
+
+/* Once the existing item graphics are loaded, repaint on state changes
+ * instead of redrawing the entire bevelled calendar eight times a second. */
+static int daily_needs_repaint(void) {
+	AcquireSRWLockShared(&daily_lock_);
+	int total = (int)daily_current_.total;
+	int changed = daily_painted_generation_ != daily_generation_ ||
+		daily_painted_claimed_ != daily_current_.claimed ||
+		daily_painted_can_claim_ != daily_current_.can_claim ||
+		daily_painted_pending_ != daily_pending_ ||
+		daily_painted_result_ != daily_result_;
+	ReleaseSRWLockShared(&daily_lock_);
+	if (changed || !daily_slots_attempted_) return 1;
+	for (int i=0; i<total && i<HRO_DAILY_MAX; ++i)
+		if (!daily_icon_attempted_[i]) return 1;
+	return 0;
 }
 
 static LRESULT CALLBACK daily_window_proc(HWND window, UINT message, WPARAM w, LPARAM l) {
@@ -190,7 +299,7 @@ static LRESULT CALLBACK daily_window_proc(HWND window, UINT message, WPARAM w, L
 	 * away from the DirectDraw game. */
 	if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
 	if (message == WM_TIMER) {
-		if (IsWindowVisible(window)) InvalidateRect(window, NULL, FALSE);
+		if (IsWindowVisible(window) && daily_needs_repaint()) InvalidateRect(window, NULL, FALSE);
 		return 0;
 	}
 	if (message == WM_CLOSE || (message == WM_KEYDOWN && w == VK_ESCAPE)) {
@@ -201,16 +310,21 @@ static LRESULT CALLBACK daily_window_proc(HWND window, UINT message, WPARAM w, L
 		if (!area.right || !area.bottom) return 0;
 		int x = (int)(short)LOWORD(l) * DAILY_W / area.right;
 		int y = (int)(short)HIWORD(l) * DAILY_H / area.bottom;
-		if (x >= 590 && x <= 620 && y >= 16 && y <= 44) {
+		if (daily_hit(daily_close_rect(),x,y)) {
 			daily_hide(); ShowWindow(window, SW_HIDE); return 0;
 		}
-		if (x >= 414 && x <= 618 && y >= 411 && y <= 451) {
+		if (daily_hit(daily_claim_rect(),x,y)) {
 			daily_claim(); InvalidateRect(window,NULL,FALSE); return 0;
 		}
-		if (x >= 20 && x < 620 && y >= 93 && y < 381) {
-			int index = (y - 93) / 72 * 8 + (x - 20) / 75;
-			if (index >= 0 && index < HRO_DAILY_MAX) daily_selected_ = index;
-			InvalidateRect(window,NULL,FALSE);
+		AcquireSRWLockShared(&daily_lock_);
+		int total = (int)daily_current_.total;
+		ReleaseSRWLockShared(&daily_lock_);
+		for (int i=0; i<total && i<HRO_DAILY_MAX; ++i) {
+			if (daily_hit(daily_cell(i),x,y)) {
+				daily_selected_ = i;
+				InvalidateRect(window,NULL,FALSE);
+				break;
+			}
 		}
 		return 0;
 	}
