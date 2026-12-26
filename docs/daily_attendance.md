@@ -38,7 +38,10 @@ not call the stock Attendance window or open during login.
   the existing albums and recipe book, without stealing the game's focus.
   Transient foreground loss does not hide it; a verified switch to another
   app hides it after 250 ms. Closing it manually remains distinct from hiding
-  during Alt-Tab. Duplicate catalogue serials are ignored.
+  during Alt-Tab. Duplicate catalogue serials are ignored. The HUD also
+  maintains TOPMOST placement while the game has focus, independent of
+  window geometry and visibility, without activating or repainting on every
+  Z-order update. It does not raise over a different foreground application.
 - A claim response never reopens a closed window. Timeout/reload/day rollover
   requires reopening with the native button, rather than retrying blindly.
 - Existing stock packet filtering is unchanged; the daily parser independently
@@ -76,7 +79,9 @@ or account ID is sent with the native claim.
 - Test 28, 29, 30 and 31 configured consecutive days; short months disable
   out-of-month slots, February leap-year handling is server-authoritative.
 - Leave the window open for at least 30 seconds; move/click inside it and
-  back in the game. Check that the popup does not flicker or steal focus.
+  back in the game. Check that the popup stays in front of the game even
+  when the game receives mouse input, and that it does not flicker or steal
+  focus.
 - Test warp/death/NPC interaction, switching characters, minimizing,
   alt-tab and small windowed game resolution. After pressing X, Alt-Tab back
   to the game and confirm it stays closed until the menu button is pressed.

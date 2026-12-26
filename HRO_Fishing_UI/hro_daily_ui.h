@@ -237,6 +237,20 @@ static LRESULT CALLBACK daily_window_proc(HWND window, UINT message, WPARAM w, L
 	return DefWindowProcA(window,message,w,l);
 }
 
+/* Win32 visibility is not the same thing as being in front. The game may
+ * raise its DirectDraw window without changing the popup's rectangle or
+ * WS_VISIBLE flag. Walk upward from the owner to check actual Z-order. */
+static int daily_is_above_game(void) {
+	HWND current = GetWindow(game_, GW_HWNDPREV);
+	for (int i = 0; current && i < 512; ++i) {
+		if (current == daily_window_) return 1;
+		HWND next = GetWindow(current, GW_HWNDPREV);
+		if (next == current) break;
+		current = next;
+	}
+	return 0;
+}
+
 static void daily_update_window(void) {
 	if (!daily_window_) return;
 	/* The requested/open state belongs exclusively to the server catalogue
@@ -272,6 +286,20 @@ static void daily_update_window(void) {
 		SetWindowPos(daily_window_, HWND_TOPMOST, x, y, width, height,
 			SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
 		InvalidateRect(daily_window_, NULL, FALSE);
+	} else if (focus == HRO_DAILY_FOCUS_GAME) {
+		/* Match the fishing HUD's continuous TOPMOST placement while the
+		 * game itself has focus. No move, resize, activation or repaint:
+		 * only restore stacking. If another HRO popup has focus, raise only
+		 * when the daily overlay has fallen behind the game. */
+		int game_foreground = foreground == game_ ||
+			(foreground && GetAncestor(foreground, GA_ROOT) == game_);
+		int topmost = (GetWindowLongPtrA(daily_window_, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+		if (hro_daily_should_raise(requested, owner_ready, visible, focus,
+			game_foreground, game_foreground || daily_is_above_game(), topmost)) {
+			SetWindowPos(daily_window_, HWND_TOPMOST, 0, 0, 0, 0,
+				SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+				SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+		}
 	}
 }
 #endif

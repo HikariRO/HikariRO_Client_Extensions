@@ -44,7 +44,18 @@ static void test_visibility(void) {
 	assert(hro_daily_should_show(&state,1,1,1,HRO_DAILY_FOCUS_OTHER,UINT32_MAX-99u));
 	assert(hro_daily_should_show(&state,1,1,1,HRO_DAILY_FOCUS_OTHER,149u));
 	assert(!hro_daily_should_show(&state,1,1,1,HRO_DAILY_FOCUS_OTHER,150u));
-	puts("PASS: focus transitions, Alt-Tab, minimizing, explicit close and timer wrap");
+	/* A visible popup can be behind the game even with unchanged geometry.
+	 * Restore TOPMOST without changing logical/open state. */
+	assert(hro_daily_should_raise(1,1,1,HRO_DAILY_FOCUS_GAME,1,1,1));
+	assert(hro_daily_should_raise(1,1,1,HRO_DAILY_FOCUS_GAME,0,0,1));
+	assert(hro_daily_should_raise(1,1,1,HRO_DAILY_FOCUS_GAME,0,1,0));
+	assert(!hro_daily_should_raise(1,1,1,HRO_DAILY_FOCUS_GAME,0,1,1));
+	assert(!hro_daily_should_raise(1,1,1,HRO_DAILY_FOCUS_OTHER,0,0,1));
+	assert(!hro_daily_should_raise(1,1,1,HRO_DAILY_FOCUS_UNKNOWN,0,0,1));
+	assert(!hro_daily_should_raise(0,1,1,HRO_DAILY_FOCUS_GAME,1,0,1));
+	assert(!hro_daily_should_raise(1,0,1,HRO_DAILY_FOCUS_GAME,1,0,1));
+	assert(!hro_daily_should_raise(1,1,0,HRO_DAILY_FOCUS_GAME,1,0,1));
+	puts("PASS: focus transitions, Alt-Tab, minimizing, explicit close, timer wrap and Z-order restoration");
 }
 int main(void) {
 	test_visibility();

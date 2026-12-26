@@ -40,4 +40,12 @@ static int hro_daily_should_show(HroDailyVisibility* state, int requested,
 	}
 	return (uint32_t)(now - state->other_since) < 250u;
 }
+/* Independently of show/hide, maintain stacking while the game is foreground.
+ * Other owned overlays keep their Z-order if attendance is already above
+ * the game. Never raise a logically closed popup or cover another app. */
+static int hro_daily_should_raise(int requested, int owner_ready, int visible,
+	enum HroDailyFocus focus, int game_foreground, int above_owner, int topmost) {
+	return requested && owner_ready && visible && focus == HRO_DAILY_FOCUS_GAME &&
+		(game_foreground || !above_owner || !topmost);
+}
 #endif
