@@ -11,6 +11,7 @@ static void handle(void* ignored, const char* text) {
 	++records;
 	if (text[0]=='B') assert(hro_daily_begin(&catalog,text+2));
 	if (text[0]=='R') assert(hro_daily_reward(&catalog,text+2));
+	if (text[0]=='M') assert(hro_daily_metadata(&catalog,text+2));
 	if (text[0]=='E') { assert(hro_daily_complete(&catalog,text+2)); ++opened; }
 }
 static size_t packet(unsigned char* bytes, const char* payload) {
@@ -72,6 +73,8 @@ int main(void) {
 		for (unsigned int day=1; day<=total; ++day) {
 			snprintf(row,sizeof(row),"R|7|%u|%u|4|Small Life Potion|Small_Life_Potion",day,1000+day);
 			length += packet(stream+length,row);
+			snprintf(row,sizeof(row),"M|7|%u|%u|%u",day,day%5,day*1440u);
+			length += packet(stream+length,row);
 		}
 		length += packet(stream+length,"E|7");
 		/* Every possible split between two reads, including split packet headers. */
@@ -80,9 +83,12 @@ int main(void) {
 			memset(&catalog,0,sizeof(catalog)); opened=records=0;
 			hro_daily_wire_feed(&wire,stream,split,handle,NULL);
 			hro_daily_wire_feed(&wire,stream+split,length-split,handle,NULL);
-			assert(opened==1 && records==(int)total+2);
+			assert(opened==1 && records==(int)total*2+2);
 			assert(catalog.total==total && catalog.eligible==eligible);
 			assert(catalog.rewards[total-1].id==1000+total);
+			assert(catalog.rewards[total-1].metadata_known);
+			assert(catalog.rewards[total-1].bound==total%5);
+			assert(catalog.rewards[total-1].duration==total*1440u);
 		}
 		HroDailyWire one={0}; opened=records=0;
 		for (size_t i=0; i<length; ++i) hro_daily_wire_feed(&one,stream+i,1,handle,NULL);
@@ -99,6 +105,39 @@ int main(void) {
 	assert(!hro_daily_reward(&catalog,"9|1|100|1|Name|../Aegis"));
 	assert(hro_daily_reward(&catalog,"9|1|100|1|Name|Aegis"));
 	assert(!hro_daily_reward(&catalog,"9|1|101|1|Other|Other"));
+	/* Legacy catalogues are valid without metadata, but never silently
+	 * treated as unbound/permanent. New records must be complete and valid. */
+	assert(hro_daily_begin(&catalog,"10|20270101|20270131|0|2|2|1"));
+	assert(!hro_daily_metadata(&catalog,"10|1|1|1440"));
+	assert(hro_daily_reward(&catalog,"10|1|100|1|Name|Aegis"));
+	assert(hro_daily_reward(&catalog,"10|2|101|1|Other|Resource"));
+	assert(hro_daily_complete(&catalog,"10"));
+	assert(!catalog.rewards[0].metadata_known);
+	assert(!hro_daily_metadata(&catalog,"9|1|1|1440"));
+	assert(!hro_daily_metadata(&catalog,"10|3|1|1440"));
+	assert(!hro_daily_metadata(&catalog,"10|1|5|1440"));
+	assert(!hro_daily_metadata(&catalog,"10|1|1|65536"));
+	assert(!hro_daily_metadata(&catalog,"10|1|1|-1"));
+	assert(!hro_daily_metadata(&catalog,"10|1|1|1440|extra"));
+	assert(hro_daily_metadata(&catalog,"10|1|1|0"));
+	assert(!hro_daily_complete(&catalog,"10")); /* partial metadata */
+	assert(!hro_daily_metadata(&catalog,"10|1|0|1440"));
+	assert(hro_daily_metadata(&catalog,"10|2|0|65535"));
+	assert(hro_daily_complete(&catalog,"10"));
+	assert(catalog.rewards[0].metadata_known && catalog.rewards[0].bound == HRO_DAILY_BOUND_ACCOUNT && catalog.rewards[0].duration == 0);
+	assert(catalog.rewards[1].metadata_known && catalog.rewards[1].bound == HRO_DAILY_BOUND_NONE && catalog.rewards[1].duration == 65535u);
+	assert(!strcmp(hro_daily_bound_name(HRO_DAILY_BOUND_ACCOUNT),"Account"));
+	assert(!strcmp(hro_daily_bound_name(HRO_DAILY_BOUND_CHAR),"Character"));
+	char formatted[64];
+	hro_daily_duration_text(0,formatted,sizeof(formatted)); assert(!strcmp(formatted,"Permanent"));
+	hro_daily_duration_text(1,formatted,sizeof(formatted)); assert(!strcmp(formatted,"1 minute"));
+	hro_daily_duration_text(60,formatted,sizeof(formatted)); assert(!strcmp(formatted,"1 hour"));
+	hro_daily_duration_text(90,formatted,sizeof(formatted)); assert(!strcmp(formatted,"1h 30m"));
+	hro_daily_duration_text(1440,formatted,sizeof(formatted)); assert(!strcmp(formatted,"1 day"));
+	hro_daily_duration_text(10080,formatted,sizeof(formatted)); assert(!strcmp(formatted,"7 days"));
+	hro_daily_duration_text(65535,formatted,sizeof(formatted)); assert(!strcmp(formatted,"45 days 12h 15m"));
+	puts("PASS: optional binding/rental metadata, validation, legacy compatibility and duration formatting");
+
 	HroDailyWire wire={0};
 	records=opened=0;
 	size_t len=packet(stream,"E|9");

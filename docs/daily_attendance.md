@@ -2,7 +2,8 @@
 
 Test with the emulator branch `hro_daily_rewards_test` and this extension
 branch `hro_daily_rewards_ui`. The two revisions are intended to be deployed
-together; an older DLL will not interpret the new private control messages.
+together for the full feature set. An older daily-attendance DLL still opens
+catalogues but does not display reward binding or rental metadata.
 
 ## Build and installation
 
@@ -63,6 +64,10 @@ Fields are pipe-delimited:
   eligible count, can claim (0/1).
 - R: serial, consecutive day (1-based), numeric item ID, amount, display
   name, AegisName fallback.
+- M: serial, consecutive day (1-based), bound type (0 None, 1 Account,
+  2 Guild, 3 Party, 4 Character), rental duration in minutes (0 permanent).
+  Sent after each R. A legacy catalogue without M is accepted, but if any
+  M is supplied the entire metadata set must be valid and complete.
 - E: serial. Publish only a complete unique catalogue.
 - S: serial, claimed count, can claim, result (1 collected, 2 inventory,
   3 reopen, 4 progress save failure).
@@ -79,6 +84,13 @@ or account ID is sent with the native claim.
   the compact Claim/Close hit areas, including scaled-down game windows.
 - Claim once, click repeatedly, change characters: exactly one account reward
   per server day; count persists across server restart.
+- Right-click an item to see its local description and server-configured
+  binding and duration (e.g. Binding: Account; Rental: 7 days). Permanent
+  rewards show Duration: Permanent. The information stays visible when
+  scrolling; the duration is the configured rental length, not a countdown.
+  Test a legacy server without metadata and confirm that no binding/duration
+  is inferred. Drag both windows and verify the information window remains
+  above the calendar.
 - Full inventory/weight: no reward or progress consumed; retry when free.
 - Reload YAML while open: claim rejected, reopen for fresh catalogue.
 - Test 28, 29, 30 and 31 configured consecutive days; short months disable

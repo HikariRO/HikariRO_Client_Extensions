@@ -175,7 +175,9 @@ static int daily_is_above_window(HWND above, HWND below) {
 /* Item information is independent of the claim and uses the installed
  * itemInfo description. It never requests an item from the map-server. */
 #define DAILY_INFO_W 280
-#define DAILY_INFO_H 340
+#define DAILY_INFO_H 380
+#define DAILY_INFO_TRACK_TOP 136
+#define DAILY_INFO_TRACK_BOTTOM 344
 static HWND daily_info_window_;
 static int daily_info_open_, daily_info_index_, daily_info_scroll_, daily_info_max_scroll_;
 static unsigned long daily_info_generation_;
@@ -234,8 +236,8 @@ static void daily_info_select(int index) {
 }
 
 static RECT daily_info_close_rect(void) { RECT r = {254,5,272,22}; return r; }
-static RECT daily_info_up_rect(void) { RECT r = {253,78,269,96}; return r; }
-static RECT daily_info_down_rect(void) { RECT r = {253,304,269,322}; return r; }
+static RECT daily_info_up_rect(void) { RECT r = {253,DAILY_INFO_TRACK_TOP-18,269,DAILY_INFO_TRACK_TOP}; return r; }
+static RECT daily_info_down_rect(void) { RECT r = {253,DAILY_INFO_TRACK_BOTTOM,269,DAILY_INFO_TRACK_BOTTOM+18}; return r; }
 
 static void daily_info_scroll(int delta) {
 	int position = daily_info_scroll_ + delta;
@@ -279,9 +281,30 @@ static void daily_info_paint(HDC dc) {
 	daily_text(dc,name,daily_info_reward_.name,blue,DT_WORDBREAK|DT_END_ELLIPSIS);
 	SelectObject(dc,normal);
 
-	RECT paper = {11,75,269,326};
+	/* Instance restrictions come from the reward configuration, not the
+	 * base item's local description. Keep them visible when scrolling. */
+	RECT restrictions = {11,75,269,109};
+	daily_bevel(dc,restrictions,RGB(234,241,249),shadow,light);
+	RECT binding = {17,77,264,92}, duration = {17,92,264,107};
+	if (daily_info_reward_.metadata_known) {
+		char binding_text[64], duration_value[64], duration_text[80];
+		wsprintfA(binding_text,"Binding: %s",hro_daily_bound_name(daily_info_reward_.bound));
+		hro_daily_duration_text(daily_info_reward_.duration,duration_value,sizeof(duration_value));
+		wsprintfA(duration_text,"%s: %s",daily_info_reward_.duration ? "Rental" : "Duration",duration_value);
+		daily_text(dc,binding,binding_text,blue,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+		daily_text(dc,duration,duration_text,daily_info_reward_.duration ? RGB(142,84,29) : ink,
+			DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+	} else {
+		/* The previous emulator did not send these fields. Do not invent
+		 * a binding or call the reward permanent in that case. */
+		RECT unavailable = {17,77,264,107};
+		daily_text(dc,unavailable,"Reward binding and rental not available.",RGB(102,111,125),
+			DT_LEFT|DT_WORDBREAK);
+	}
+
+	RECT paper = {11,115,269,366};
 	daily_bevel(dc,paper,RGB(253,253,250),shadow,light);
-	RECT viewport = {17,80,248,321};
+	RECT viewport = {17,120,248,361};
 	RECT measured = viewport;
 	SetTextColor(dc,ink);
 	DrawTextW(dc,daily_info_description_,-1,&measured,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX|DT_EDITCONTROL);
@@ -297,13 +320,13 @@ static void daily_info_paint(HDC dc) {
 		DrawTextW(dc,daily_info_description_,-1,&text,DT_WORDBREAK|DT_NOPREFIX|DT_EDITCONTROL);
 		RestoreDC(dc,saved);
 	}
-	RECT track = {253,96,269,304};
+	RECT track = {253,DAILY_INFO_TRACK_TOP,269,DAILY_INFO_TRACK_BOTTOM};
 	daily_bevel(dc,track,RGB(216,228,241),shadow,light);
 	int track_height = track.bottom-track.top-2;
 	int thumb_height = daily_info_max_scroll_ ? track_height*visible/(visible+daily_info_max_scroll_) : track_height;
 	if (thumb_height < 12) thumb_height = 12;
 	int offset = daily_info_max_scroll_ ? (track_height-thumb_height)*daily_info_scroll_/daily_info_max_scroll_ : 0;
-	RECT thumb = {254,97+offset,268,97+offset+thumb_height};
+	RECT thumb = {254,DAILY_INFO_TRACK_TOP+1+offset,268,DAILY_INFO_TRACK_TOP+1+offset+thumb_height};
 	daily_gradient(dc,thumb,light,RGB(167,199,230));
 	daily_edges(dc,thumb,light,shadow);
 	RECT up = daily_info_up_rect(), down = daily_info_down_rect();
@@ -341,8 +364,9 @@ static LRESULT CALLBACK daily_info_window_proc(HWND window, UINT message, WPARAM
 		if (daily_hit(daily_info_close_rect(),x,y)) daily_info_close();
 		else if (daily_hit(daily_info_up_rect(),x,y)) daily_info_scroll(-36);
 		else if (daily_hit(daily_info_down_rect(),x,y)) daily_info_scroll(36);
-		else if (x >= 253 && x < 269 && y >= 96 && y < 304 && daily_info_max_scroll_) {
-			int target = (y-96)*daily_info_max_scroll_/207;
+		else if (x >= 253 && x < 269 && y >= DAILY_INFO_TRACK_TOP &&
+			y < DAILY_INFO_TRACK_BOTTOM && daily_info_max_scroll_) {
+			int target = (y-DAILY_INFO_TRACK_TOP)*daily_info_max_scroll_/(DAILY_INFO_TRACK_BOTTOM-DAILY_INFO_TRACK_TOP-1);
 			daily_info_scroll(target-daily_info_scroll_);
 		}
 		return 0;

@@ -39,6 +39,8 @@ static void daily_record(void* context, const char* record) {
 		}
 	} else if (record[0] == 'R' && daily_staging_valid_ && socket == daily_staging_socket_) {
 		if (!hro_daily_reward(&daily_staging_, payload)) daily_staging_valid_ = 0;
+	} else if (record[0] == 'M' && daily_staging_valid_ && socket == daily_staging_socket_) {
+		if (!hro_daily_metadata(&daily_staging_, payload)) daily_staging_valid_ = 0;
 	} else if (record[0] == 'E' && daily_staging_valid_ && socket == daily_staging_socket_) {
 		if (hro_daily_complete(&daily_staging_, payload)) {
 			daily_current_ = daily_staging_;
