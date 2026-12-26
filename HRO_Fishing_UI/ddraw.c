@@ -12,6 +12,7 @@ typedef HRESULT (WINAPI *CreateFn)(GUID*, void**, REFIID, void*);
 typedef HRESULT (WINAPI *EnumFn)(void*, void*, DWORD);
 typedef int (WSAAPI *RecvFn)(SOCKET, char*, int, int);
 typedef int (WSAAPI *SendFn)(SOCKET, const char*, int, int);
+typedef int (WSAAPI *CloseSocketFn)(SOCKET);
 typedef int (WSAAPI *WSARecvFn)(SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD,
 	LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
 static HMODULE real_ddraw;
@@ -19,6 +20,7 @@ static CreateFn real_create;
 static EnumFn real_enum;
 static RecvFn real_recv;
 static SendFn real_send;
+static CloseSocketFn real_closesocket;
 static WSARecvFn real_wsarecv;
 static volatile LONG state_, tension_, distance_, resistance_, action_;
 static volatile LONG fishing_level_, fishing_exp_, fishing_next_exp_;
@@ -760,11 +762,26 @@ static int strip_card_chat_packets(char* data, int length) {
 	return length;
 }
 
+#include "hro_daily_network.h"
+
+static int WSAAPI hooked_closesocket(SOCKET socket) {
+	daily_disconnected(socket);
+	return real_closesocket(socket);
+}
+
 static int WSAAPI hooked_recv(SOCKET s, char* buffer, int length, int flags) {
 	InterlockedIncrement(&recv_calls_);
 	for (;;) {
 		int result = real_recv(s, buffer, length, flags);
-		if (result <= 0) return result;
+		if (result <= 0) {
+			int error = result == SOCKET_ERROR ? WSAGetLastError() : 0;
+			if (result == 0 || (error != WSAEWOULDBLOCK && error != WSAEINTR))
+				daily_disconnected(s);
+			if (result == SOCKET_ERROR) WSASetLastError(error);
+			return result;
+		}
+		result = daily_receive(s, buffer, result);
+		if (!result) continue;
 		parse_marker(buffer, result);
 		result = strip_card_chat_packets(buffer, result);
 		if (result > 0) return result;
@@ -815,7 +832,12 @@ static int WSAAPI hooked_send(SOCKET socket, const char* buffer, int length, int
 		}
 		break;
 	}
-	return real_send(socket, buffer, length, flags);
+	AcquireSRWLockExclusive(&daily_send_lock_);
+	int sent = real_send(socket, buffer, length, flags);
+	int error = sent == SOCKET_ERROR ? WSAGetLastError() : 0;
+	ReleaseSRWLockExclusive(&daily_send_lock_);
+	if (sent == SOCKET_ERROR) WSASetLastError(error);
+	return sent;
 }
 
 static BOOL cooking_replay_command(const char* command) {
@@ -839,8 +861,17 @@ static int WSAAPI hooked_wsarecv(SOCKET socket, LPWSABUF buffers, DWORD count,
 	InterlockedIncrement(&wsarecv_calls_);
 	for (;;) {
 		int result = real_wsarecv(socket, buffers, count, received, flags, overlapped, completion);
-		if (result != 0 || !received || *received == 0 || overlapped)
+		if (result != 0 || !received || *received == 0 || overlapped) {
+			if (!overlapped && result == 0 && received && *received == 0)
+				daily_disconnected(socket);
+			else if (result == SOCKET_ERROR) {
+				int error = WSAGetLastError();
+				if (!overlapped && error != WSAEWOULDBLOCK && error != WSAEINTR)
+					daily_disconnected(socket);
+				WSASetLastError(error);
+			}
 			return result;
+		}
 
 		const DWORD original_length = *received;
 		char* contiguous = (char*)HeapAlloc(GetProcessHeap(), 0, original_length);
@@ -853,8 +884,9 @@ static int WSAAPI hooked_wsarecv(SOCKET socket, LPWSABUF buffers, DWORD count,
 			if (chunk > 0) CopyMemory(contiguous + copied, buffers[i].buf, chunk);
 			copied += chunk;
 		}
-		parse_marker(contiguous, (int)copied);
-		DWORD kept = (DWORD)strip_card_chat_packets(contiguous, (int)copied);
+		copied = (DWORD)daily_receive(socket, contiguous, (int)copied);
+		if (copied) parse_marker(contiguous, (int)copied);
+		DWORD kept = copied ? (DWORD)strip_card_chat_packets(contiguous, (int)copied) : 0;
 		DWORD source = 0;
 		for (DWORD i = 0; i < count && source < kept; ++i) {
 			DWORD chunk = buffers[i].len < kept - source ? buffers[i].len : kept - source;
@@ -903,6 +935,7 @@ static void hook_recv(void) {
 	if (!ws) return;
 	real_recv = (RecvFn)GetProcAddress(ws, "recv");
 	real_send = (SendFn)GetProcAddress(ws, "send");
+	real_closesocket = (CloseSocketFn)GetProcAddress(ws, "closesocket");
 	real_wsarecv = (WSARecvFn)GetProcAddress(ws, "WSARecv");
 	int recv_count = 0, send_count = 0, wsarecv_count = 0;
 	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
@@ -912,6 +945,7 @@ static void hook_recv(void) {
 		if (Module32First(snapshot, &entry)) do {
 			recv_count += replace_imports(entry.hModule, (void*)real_recv, (void*)hooked_recv);
 			send_count += replace_imports(entry.hModule, (void*)real_send, (void*)hooked_send);
+			replace_imports(entry.hModule, (void*)real_closesocket, (void*)hooked_closesocket);
 			wsarecv_count += replace_imports(entry.hModule, (void*)real_wsarecv, (void*)hooked_wsarecv);
 		} while (Module32Next(snapshot, &entry));
 		CloseHandle(snapshot);
@@ -3127,6 +3161,8 @@ static LRESULT CALLBACK cooking_book_proc(HWND window, UINT message, WPARAM w, L
 	return DefWindowProcA(window, message, w, l);
 }
 
+#include "hro_daily_ui.h"
+
 static DWORD WINAPI hud_thread(void* unused) {
 	(void)unused;
 	hook_recv();
@@ -3184,6 +3220,16 @@ static DWORD WINAPI hud_thread(void* unused) {
 	SetTimer(cooking_book_, 1, 120, NULL);
 	SetWindowLongPtrA(cooking_book_, GWLP_HWNDPARENT, (LONG_PTR)game_);
 	log_line(cooking_book_ ? "Cooking Recipe Book window created." : "ERROR: Recipe Book creation failed.");
+	WNDCLASSA daily_class = {0};
+	daily_class.lpfnWndProc = daily_window_proc;
+	daily_class.hInstance = wc.hInstance;
+	daily_class.hCursor = LoadCursor(NULL, IDC_ARROW);
+	daily_class.lpszClassName = "HRODailyAttendance";
+	RegisterClassA(&daily_class);
+	daily_window_ = CreateWindowExA(WS_EX_TOOLWINDOW, daily_class.lpszClassName,
+		"Daily Attendance", WS_POPUP, 0, 0, DAILY_W, DAILY_H,
+		game_, NULL, daily_class.hInstance, NULL);
+	if (daily_window_) SetTimer(daily_window_, 1, 120, NULL);
 	MSG message;
 	for (;;) {
 		while (PeekMessageA(&message, NULL, 0, 0, PM_REMOVE)) {
@@ -3200,6 +3246,8 @@ static DWORD WINAPI hud_thread(void* unused) {
 				SetWindowLongPtrA(album_, GWLP_HWNDPARENT, (LONG_PTR)game_);
 				SetWindowLongPtrA(card_album_, GWLP_HWNDPARENT, (LONG_PTR)game_);
 				SetWindowLongPtrA(cooking_book_, GWLP_HWNDPARENT, (LONG_PTR)game_);
+				if (daily_window_) SetWindowLongPtrA(daily_window_, GWLP_HWNDPARENT, (LONG_PTR)game_);
+				daily_hide();
 				log_line("HikariRO game window updated.");
 			}
 		}
@@ -3264,6 +3312,7 @@ static DWORD WINAPI hud_thread(void* unused) {
 				if (!was_visible) InvalidateRect(cooking_book_, NULL, FALSE);
 			}
 		} else ShowWindow(cooking_book_, SW_HIDE);
+		daily_update_window();
 		Sleep(33);
 	}
 }

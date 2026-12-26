@@ -1,0 +1,84 @@
+# HikariRO Daily Attendance
+
+Test with the emulator branch `hro_daily_rewards_test` and this extension
+branch `hro_daily_rewards_ui`. The two revisions are intended to be deployed
+together; an older DLL will not interpret the new private control messages.
+
+## Build and installation
+
+Compile the actual x86 source in `HRO_Fishing_UI` using Visual Studio Build
+Tools with the Desktop development with C++ workload:
+
+```bat
+HRO_Fishing_UI\build_x86.bat
+```
+
+Back up the installed `ddraw.dll` and install the new root-level
+`ddraw.dll` beside `raghikari.exe` once. Do not copy any data files or modify
+the EXE, GRF, Lua/LUB, or DATA.ini. The existing DLL's Fishing HUD, Album,
+Card Album, Cooking Recipe Book and Storage filters remain in the same build.
+
+The original Attendance Check menu button requests UI type 5 in packet
+0x0A68. The emulator exclusively owns the monthly configuration and sends
+the catalogue as private 0x008e messages. The DLL opens a separate owned
+Win32 window only after a complete catalogue (1–31 entries) arrives. It does
+not call the stock Attendance window or open during login.
+
+- Existing official slot BMPs `check_attendance/bt_slot_a.bmp` and
+  `bt_slot_b.bmp` are loaded from loose data or the client's DATA.ini GRFs.
+- Official item icons resolve through installed itemInfo and GRFs with an
+  AegisName fallback. Nothing is copied into the extension repository.
+- Missing/unsupported graphics degrade to text and a placeholder, without
+  affecting entitlement or item delivery.
+- The current client, 20250604, uses the plain two-byte native 0x0AEF claim
+  packet; the server explicitly rejects custom obfuscated configurations.
+  This does not replay packets or type a chat command. Future client builds
+  need compatibility testing.
+- A claim response never reopens a closed window. Timeout/reload/day rollover
+  requires reopening with the native button, rather than retrying blindly.
+- Existing stock packet filtering is unchanged; the daily parser independently
+  reassembles private records, including fragmented headers and payloads.
+  Complete daily packets and identifiable fragments are removed from chat.
+  A fragment split before the distinctive marker can be recognized is kept
+  byte-for-byte to avoid damaging unrelated game traffic.
+
+### Wire format
+
+Each private message has the exact prefix `HRODAILY|` and terminator `;`.
+Fields are pipe-delimited:
+
+- B: serial, server date (YYYYMMDD), cycle end, claimed, configured count,
+  eligible count, can claim (0/1).
+- R: serial, consecutive day (1-based), numeric item ID, amount, display
+  name, AegisName fallback.
+- E: serial. Publish only a complete unique catalogue.
+- S: serial, claimed count, can claim, result (1 collected, 2 inventory,
+  3 reopen, 4 progress save failure).
+- X: serial. Close when the server invalidates the offer.
+
+The DLL never decides which reward is granted; no date, day, item, amount,
+or account ID is sent with the native claim.
+
+### QA checklist
+
+- Login/relog: no window opens; optional chat reminder only.
+- Original menu icon: all configured rewards show, with actual item icons,
+  names, quantities and status; reopen after close.
+- Claim once, click repeatedly, change characters: exactly one account reward
+  per server day; count persists across server restart.
+- Full inventory/weight: no reward or progress consumed; retry when free.
+- Reload YAML while open: claim rejected, reopen for fresh catalogue.
+- Test 28, 29, 30 and 31 configured consecutive days; short months disable
+  out-of-month slots, February leap-year handling is server-authoritative.
+- Test warp/death/NPC interaction, switching characters, minimizing,
+  alt-tab and small windowed game resolution.
+- Smoke-test existing fishing, card, cooking and storage features.
+- Confirm the DLL build and test in the actual 20250604 client; portable
+  parser tests alone cannot prove Win32 rendering or packet-hook behavior.
+
+Portable protocol tests (Linux/GCC):
+
+```sh
+gcc -std=c11 -O2 -Wall -Wextra -Werror tests/daily_protocol_test.c -o daily_protocol_test
+./daily_protocol_test
+```
