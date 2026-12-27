@@ -18,7 +18,7 @@ jobs:
         shell: cmd
         run: |
           cd HRO_Fishing_UI
-          cl /nologo /O2 /LD /MT /W3 ddraw.c miniz.c miniz_tdef.c miniz_tinfl.c miniz_zip.c /link /DEF:ddraw.def /OUT:..\ddraw.dll user32.lib gdi32.lib msimg32.lib ws2_32.lib
+          cl /nologo /O2 /LD /MT /W3 /guard:cf ddraw.c miniz.c miniz_tdef.c miniz_tinfl.c miniz_zip.c /link /GUARD:CF /DYNAMICBASE /NXCOMPAT /DEF:ddraw.def /OUT:..\ddraw.dll user32.lib gdi32.lib msimg32.lib ws2_32.lib
       - uses: actions/upload-artifact@v4
         with:
           name: HikariRO-Cooking-ddraw-x86

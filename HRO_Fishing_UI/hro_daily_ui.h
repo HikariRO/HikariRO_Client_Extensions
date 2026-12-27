@@ -1,0 +1,951 @@
+#ifndef HRO_DAILY_UI_H
+#define HRO_DAILY_UI_H
+#include "hro_daily_visibility.h"
+
+static HroDailyVisibility daily_visibility_;
+
+#define DAILY_W 526
+#define DAILY_H 384
+static HBITMAP daily_icons_[HRO_DAILY_MAX], daily_slots_[2];
+static uint32_t daily_icon_ids_[HRO_DAILY_MAX];
+static char daily_icon_resources_[HRO_DAILY_MAX][64];
+static int daily_icon_attempted_[HRO_DAILY_MAX], daily_slots_attempted_;
+static int daily_selected_ = -1;
+static unsigned long daily_painted_generation_;
+static uint32_t daily_painted_claimed_, daily_painted_can_claim_;
+static int daily_painted_pending_, daily_painted_result_;
+
+static HBITMAP daily_load_slot(const char* filename) {
+	return load_named_bitmap("data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\check_attendance\\", filename, "");
+}
+
+static void daily_bitmap(HDC dc, HBITMAP image, RECT bounds, int original_size) {
+	BITMAP bitmap;
+	if (!image || !GetObject(image, sizeof(bitmap), &bitmap) || bitmap.bmWidth <= 0 || bitmap.bmHeight <= 0) return;
+	int w = bounds.right - bounds.left, h = bounds.bottom - bounds.top;
+	if (original_size) {
+		if (w > bitmap.bmWidth) w = bitmap.bmWidth;
+		if (h > bitmap.bmHeight) h = bitmap.bmHeight;
+	}
+	if ((int64_t)w * bitmap.bmHeight > (int64_t)h * bitmap.bmWidth)
+		w = h * bitmap.bmWidth / bitmap.bmHeight;
+	else
+		h = w * bitmap.bmHeight / bitmap.bmWidth;
+	if (w <= 0 || h <= 0) return;
+	HDC source = CreateCompatibleDC(dc);
+	if (!source) return;
+	HBITMAP old = (HBITMAP)SelectObject(source, image);
+	TransparentBlt(dc, bounds.left + (bounds.right - bounds.left - w) / 2,
+		bounds.top + (bounds.bottom - bounds.top - h) / 2, w, h, source,
+		0, 0, bitmap.bmWidth, bitmap.bmHeight, RGB(255, 0, 255));
+	SelectObject(source, old);
+	DeleteDC(source);
+}
+
+static void daily_text(HDC dc, RECT rect, const char* text, COLORREF color, UINT flags) {
+	SetTextColor(dc, color);
+	DrawTextA(dc, text, -1, &rect, flags | DT_NOPREFIX);
+}
+
+/* Compact, classic game-window chrome. These are HikariRO's custom
+ * layout/colors; official slot and item textures are loaded separately. */
+static void daily_edges(HDC dc, RECT box, COLORREF light, COLORREF dark) {
+	RECT top = {box.left, box.top, box.right, box.top+1};
+	RECT left = {box.left, box.top+1, box.left+1, box.bottom};
+	RECT bottom = {box.left+1, box.bottom-1, box.right, box.bottom};
+	RECT right = {box.right-1, box.top+1, box.right, box.bottom};
+	fill_color(dc, top, light); fill_color(dc, left, light);
+	fill_color(dc, right, dark); fill_color(dc, bottom, dark);
+}
+static void daily_bevel(HDC dc, RECT box, COLORREF face, COLORREF light, COLORREF dark) {
+	fill_color(dc, box, face);
+	daily_edges(dc, box, light, dark);
+}
+static void daily_gradient(HDC dc, RECT box, COLORREF top, COLORREF bottom) {
+	int h = box.bottom-box.top;
+	for (int y=0; y<h; ++y) {
+		int d = h > 1 ? h-1 : 1;
+		COLORREF shade = RGB(
+			(GetRValue(top)*(d-y)+GetRValue(bottom)*y)/d,
+			(GetGValue(top)*(d-y)+GetGValue(bottom)*y)/d,
+			(GetBValue(top)*(d-y)+GetBValue(bottom)*y)/d);
+		RECT line = {box.left, box.top+y, box.right, box.top+y+1};
+		fill_color(dc, line, shade);
+	}
+}
+static RECT daily_cell(int index) {
+	int x = 16 + (index % 8) * 62, y = 74 + (index / 8) * 57;
+	RECT rect = {x, y, x + 58, y + 54};
+	return rect;
+}
+static RECT daily_close_rect(void) {
+	RECT rect = {500, 5, 518, 22};
+	return rect;
+}
+static RECT daily_claim_rect(void) {
+	RECT rect = {367, 339, 509, 367};
+	return rect;
+}
+static int daily_hit(RECT rect, int x, int y) {
+	return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+}
+
+
+/* Store positions relative to the game's client area, not the desktop.
+ * The HUD continues to follow the game on window moves and resolution changes. */
+typedef struct DailyWindowPosition {
+	int manual, x, y;
+	int dragging, swallow_up;
+	int grab_x, grab_y;
+} DailyWindowPosition;
+static DailyWindowPosition daily_position_, daily_info_position_;
+
+static void daily_drag_end(HWND window, DailyWindowPosition* position) {
+	position->dragging = 0;
+	if (GetCapture() == window) ReleaseCapture();
+}
+static int daily_drag_begin(HWND window, DailyWindowPosition* position,
+	int x, int y, RECT close) {
+	if (y < 4 || y >= 26 || daily_hit(close,x,y)) return 0;
+	POINT cursor;
+	RECT bounds;
+	if (!GetCursorPos(&cursor) || !GetWindowRect(window,&bounds)) return 0;
+	position->grab_x = cursor.x-bounds.left;
+	position->grab_y = cursor.y-bounds.top;
+	position->manual = 1;
+	position->dragging = position->swallow_up = 1;
+	POINT origin = {0,0};
+	ClientToScreen(game_,&origin);
+	position->x = bounds.left-origin.x;
+	position->y = bounds.top-origin.y;
+	SetCapture(window);
+	return 1;
+}
+static void daily_drag_poll(HWND window, DailyWindowPosition* position, POINT origin) {
+	if (!position->dragging) return;
+	if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
+		daily_drag_end(window,position);
+		return;
+	}
+	POINT cursor;
+	if (GetCursorPos(&cursor)) {
+		position->x = cursor.x-origin.x-position->grab_x;
+		position->y = cursor.y-origin.y-position->grab_y;
+	}
+}
+static void daily_constrain_position(DailyWindowPosition* position, POINT origin,
+	int client_width, int client_height, int width, int height, int* x, int* y) {
+	if (position->manual) {
+		*x = origin.x+position->x;
+		*y = origin.y+position->y;
+	}
+	int max_x = origin.x+client_width-width, max_y = origin.y+client_height-height;
+	if (*x > max_x) *x = max_x;
+	if (*y > max_y) *y = max_y;
+	if (*x < origin.x) *x = origin.x;
+	if (*y < origin.y) *y = origin.y;
+	/* Update the saved offset after clamping so the next drag starts at
+	 * the visible position after a game resize. */
+	if (position->manual && !position->dragging) {
+		position->x = *x-origin.x;
+		position->y = *y-origin.y;
+	}
+}
+
+/* Check actual Z-order rather than assuming ownership is sufficient. */
+static int daily_is_above_window(HWND above, HWND below) {
+	if (!above || !below || above == below) return 0;
+	HWND current = GetWindow(below,GW_HWNDPREV);
+	for (int i=0; current && i<512; ++i) {
+		if (current == above) return 1;
+		HWND next = GetWindow(current,GW_HWNDPREV);
+		if (next == current) break;
+		current = next;
+	}
+	return 0;
+}
+
+/* Item information is independent of the claim and uses the installed
+ * itemInfo description. It never requests an item from the map-server. */
+#define DAILY_INFO_W 324
+#define DAILY_INFO_H 475
+#define DAILY_INFO_TRACK_TOP 183
+#define DAILY_INFO_TRACK_BOTTOM 423
+#define DAILY_INFO_TEXT_TOP 166
+#define DAILY_INFO_TEXT_BOTTOM 441
+#define DAILY_INFO_SCROLL_X (DAILY_INFO_W-27)
+static HWND daily_info_window_;
+static int daily_info_open_, daily_info_index_, daily_info_scroll_, daily_info_max_scroll_;
+static unsigned long daily_info_generation_;
+static HroDailyReward daily_info_reward_;
+static HroPreviewText daily_info_text_;
+static HBITMAP daily_info_icon_;
+static WCHAR daily_info_status_[128];
+
+typedef struct DailyInfoRun {
+    unsigned short start, count;
+    int x,y,width;
+} DailyInfoRun;
+static DailyInfoRun daily_info_runs_[HRO_PREVIEW_CAP];
+static int daily_info_run_count_;
+static int daily_info_line_height_;
+
+static void daily_info_close(void) {
+    daily_info_open_ = 0;
+    if (daily_info_window_) {
+        daily_drag_end(daily_info_window_,&daily_info_position_);
+        ShowWindow(daily_info_window_, SW_HIDE);
+    }
+    if (daily_info_icon_) DeleteObject(daily_info_icon_);
+    daily_info_icon_ = NULL;
+    daily_info_run_count_ = 0;
+    daily_info_status_[0] = 0;
+}
+
+static int daily_info_to_wide(const char* source, WCHAR* dest, int capacity) {
+    int converted=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,source,-1,dest,capacity);
+    if (!converted) converted=MultiByteToWideChar(949,MB_ERR_INVALID_CHARS,source,-1,dest,capacity);
+    if (!converted) converted=MultiByteToWideChar(CP_ACP,0,source,-1,dest,capacity);
+    if (!converted) dest[0]=0;
+    return converted;
+}
+
+static void daily_info_select(int index) {
+    if (!daily_info_window_ || index < 0 || index >= HRO_DAILY_MAX) return;
+    AcquireSRWLockShared(&daily_lock_);
+    if (!daily_visible_ || index >= (int)daily_current_.total) {
+        ReleaseSRWLockShared(&daily_lock_);
+        return;
+    }
+    HroDailyReward reward = daily_current_.rewards[index];
+    unsigned long generation = daily_generation_;
+    ReleaseSRWLockShared(&daily_lock_);
+    if (daily_info_open_ && daily_info_generation_ == generation && daily_info_index_ == index)
+        return;
+    daily_info_close();
+    daily_info_generation_ = generation;
+    daily_info_index_ = index;
+    daily_info_reward_ = reward;
+    daily_info_scroll_ = daily_info_max_scroll_ = 0;
+    char description[HRO_PREVIEW_CAP] = {0}, resource[128] = {0};
+    WCHAR wide[HRO_PREVIEW_CAP] = {0};
+    if (!find_daily_item_description(reward.id,description,sizeof(description)) ||
+        !daily_info_to_wide(description,wide,ARRAYSIZE(wide)) || !wide[0])
+        lstrcpynW(wide,L"No description available in the installed client.",ARRAYSIZE(wide));
+    hro_preview_parse(wide,&daily_info_text_);
+    if (!find_item_resource((int)reward.id,resource,sizeof(resource)))
+        lstrcpynA(resource,reward.resource,sizeof(resource));
+    daily_info_icon_=load_collection_image(resource);
+    if (!daily_info_icon_ && daily_icons_[index] && daily_icon_ids_[index] == reward.id &&
+        !strcmp(daily_icon_resources_[index], reward.resource))
+        daily_info_icon_ = (HBITMAP)CopyImage(daily_icons_[index], IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION);
+    if (!daily_info_icon_) daily_info_icon_ = load_item_image((int)reward.id, reward.resource);
+    daily_info_open_ = 1;
+    InvalidateRect(daily_info_window_, NULL, FALSE);
+}
+
+static RECT daily_info_close_rect(void) { RECT r = {DAILY_INFO_W-26,5,DAILY_INFO_W-8,22}; return r; }
+static RECT daily_info_up_rect(void) { RECT r = {DAILY_INFO_SCROLL_X,DAILY_INFO_TRACK_TOP-18,DAILY_INFO_SCROLL_X+16,DAILY_INFO_TRACK_TOP}; return r; }
+static RECT daily_info_down_rect(void) { RECT r = {DAILY_INFO_SCROLL_X,DAILY_INFO_TRACK_BOTTOM,DAILY_INFO_SCROLL_X+16,DAILY_INFO_TRACK_BOTTOM+18}; return r; }
+
+static void daily_info_scroll(int delta) {
+    int position = daily_info_scroll_ + delta;
+    if (position < 0) position = 0;
+    if (position > daily_info_max_scroll_) position = daily_info_max_scroll_;
+    if (position != daily_info_scroll_) {
+        daily_info_scroll_ = position;
+        InvalidateRect(daily_info_window_, NULL, FALSE);
+    }
+}
+
+static int daily_info_width(HDC dc, size_t start, size_t count) {
+    SIZE size = {0,0};
+    if (count) GetTextExtentPoint32W(dc,daily_info_text_.text+start,(int)count,&size);
+    return size.cx > 0 ? size.cx : 0;
+}
+static size_t daily_info_glyph(size_t i, size_t end) {
+    WCHAR c=daily_info_text_.text[i];
+    return (c>=0xd800 && c<=0xdbff && i+1<end &&
+        daily_info_text_.text[i+1]>=0xdc00 && daily_info_text_.text[i+1]<=0xdfff) ? 2 : 1;
+}
+static void daily_info_add_run(size_t start, size_t count, int x, int y, int width) {
+    if (daily_info_run_count_ >= HRO_PREVIEW_CAP) return;
+    DailyInfoRun* run=&daily_info_runs_[daily_info_run_count_++];
+    run->start=(unsigned short)start; run->count=(unsigned short)count;
+    run->x=x; run->y=y; run->width=width;
+}
+static int daily_info_layout(HDC dc, int width) {
+    HroPreviewText* v=&daily_info_text_;
+    TEXTMETRICW metrics;
+    daily_info_line_height_=19;
+    if (GetTextMetricsW(dc,&metrics) && metrics.tmHeight+3>daily_info_line_height_)
+        daily_info_line_height_=metrics.tmHeight+3;
+    int line=daily_info_line_height_, x=0, y=0;
+    daily_info_run_count_=0;
+    for (size_t i=0;i<v->count;) {
+        if (v->text[i]==L'\n') { x=0; y+=line; ++i; continue; }
+        if (!x && (i==0 || v->text[i-1]==L'\n')) {
+            size_t end=i;
+            while (end<v->count && v->text[end]!=L'\n') ++end;
+            if (hro_preview_separator(v->text+i,end-i)) {
+                daily_info_add_run(i,0,0,y,width);
+                i=end;
+                if (i<v->count) { ++i; y+=line; }
+                continue;
+            }
+        }
+        if (v->text[i]==L' ') {
+            if (x) {
+                int space=daily_info_width(dc,i,1);
+                if (v->link[i] && x+space<width) daily_info_add_run(i,1,x,y,space);
+                x+=space;
+                if (x>=width) { x=0; y+=line; }
+            }
+            ++i; continue;
+        }
+        size_t end=i;
+        while (end<v->count && v->text[end]!=L' ' && v->text[end]!=L'\n') ++end;
+        int word=daily_info_width(dc,i,end-i);
+        if (x && x+word>width) { x=0; y+=line; }
+        while (i<end) {
+            size_t finish=i+daily_info_glyph(i,end);
+            while (finish<end && v->color[finish]==v->color[i] && v->link[finish]==v->link[i])
+                finish+=daily_info_glyph(finish,end);
+            int w=daily_info_width(dc,i,finish-i);
+            if (x+w>width) {
+                size_t split=i+daily_info_glyph(i,end);
+                int part=daily_info_width(dc,i,split-i);
+                if (x && x+part>width) { x=0; y+=line; continue; }
+                while (split<finish) {
+                    size_t next=split+daily_info_glyph(split,end);
+                    int n=daily_info_width(dc,i,next-i);
+                    if (x+n>width) break;
+                    split=next; part=n;
+                }
+                finish=split; w=part;
+            }
+            daily_info_add_run(i,finish-i,x,y,w);
+            x+=w; i=finish;
+            if (i<end && x>=width) { x=0; y+=line; }
+        }
+    }
+    return y+line;
+}
+
+static RECT daily_info_viewport(void) {
+    RECT r={17,DAILY_INFO_TEXT_TOP,DAILY_INFO_SCROLL_X-5,DAILY_INFO_TEXT_BOTTOM};
+    return r;
+}
+static int daily_info_link_at(int x,int y) {
+    RECT v=daily_info_viewport();
+    if (!daily_hit(v,x,y)) return 0;
+    for (int i=0;i<daily_info_run_count_;++i) {
+        const DailyInfoRun* r=&daily_info_runs_[i];
+        if (!r->count || !daily_info_text_.link[r->start]) continue;
+        RECT hit={v.left+r->x,v.top+r->y-daily_info_scroll_,
+            v.left+r->x+r->width,v.top+r->y-daily_info_scroll_+daily_info_line_height_};
+        if (daily_hit(hit,x,y)) return daily_info_text_.link[r->start];
+    }
+    return 0;
+}
+/* No verified entry point exists for Ragnarok's internal Navi UI.
+ * Copy the validated local destination on an explicit click instead of
+ * injecting keyboard events, sending packets or calling guessed addresses. */
+static void daily_info_copy_location(int link) {
+    if (link<1 || link>(int)daily_info_text_.nav_count) return;
+    HroPreviewNav* nav=&daily_info_text_.nav[link-1];
+    WCHAR location[96];
+    wsprintfW(location,L"%s %u %u",nav->map,nav->x,nav->y);
+    SIZE_T bytes=(lstrlenW(location)+1)*sizeof(WCHAR);
+    HGLOBAL data=GlobalAlloc(GMEM_MOVEABLE,bytes);
+    if (data) {
+        void* p=GlobalLock(data);
+        if (p) {
+            memcpy(p,location,bytes); GlobalUnlock(data);
+            if (OpenClipboard(daily_info_window_)) {
+                BOOL copied=EmptyClipboard() && SetClipboardData(CF_UNICODETEXT,data)!=NULL;
+                CloseClipboard();
+                if (copied) {
+                    wsprintfW(daily_info_status_,L"Copied: %s",location);
+                    InvalidateRect(daily_info_window_,NULL,FALSE);
+                    return; /* Windows now owns the allocation */
+                }
+            }
+        }
+        GlobalFree(data);
+    }
+    lstrcpynW(daily_info_status_,location,ARRAYSIZE(daily_info_status_));
+    InvalidateRect(daily_info_window_,NULL,FALSE);
+}
+
+static void daily_info_paint(HDC dc) {
+    const COLORREF light = RGB(255,255,255), shadow = RGB(125,144,167);
+    const COLORREF blue = RGB(46,81,124), ink = RGB(36,45,59);
+    RECT panel = {0,0,DAILY_INFO_W,DAILY_INFO_H};
+    daily_bevel(dc,panel,RGB(180,198,219),RGB(245,249,255),RGB(66,86,113));
+    RECT frame = {2,2,DAILY_INFO_W-2,DAILY_INFO_H-2};
+    daily_bevel(dc,frame,RGB(223,233,246),light,shadow);
+    RECT header = {4,4,DAILY_INFO_W-4,26};
+    daily_gradient(dc,header,RGB(222,237,251),RGB(144,179,214));
+    daily_edges(dc,header,RGB(249,252,255),RGB(90,119,155));
+    RECT body = {7,29,DAILY_INFO_W-7,DAILY_INFO_H-7};
+    daily_bevel(dc,body,RGB(244,246,250),RGB(120,146,178),light);
+    SetBkMode(dc,TRANSPARENT);
+    HFONT heading=CreateFontA(-14,0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
+        DEFAULT_QUALITY,DEFAULT_PITCH,"Tahoma");
+    HFONT normal=CreateFontA(-14,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
+        DEFAULT_QUALITY,DEFAULT_PITCH,"Tahoma");
+    HFONT previous=(HFONT)SelectObject(dc,heading);
+    RECT title={12,5,DAILY_INFO_W-32,24};
+    daily_text(dc,title,"Item Information",blue,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+    RECT close=daily_info_close_rect();
+    daily_gradient(dc,close,light,RGB(191,213,233));
+    daily_edges(dc,close,light,RGB(91,115,146));
+    daily_text(dc,close,"x",blue,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+
+    RECT icon={12,34,104,126};
+    daily_bevel(dc,icon,RGB(253,253,250),shadow,light);
+    RECT image={15,37,101,123};
+    if (daily_info_icon_) daily_bitmap(dc,daily_info_icon_,image,1);
+    else daily_text(dc,icon,"?",shadow,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    RECT name={112,36,DAILY_INFO_W-14,74};
+    WCHAR wide_name[128];
+    daily_info_to_wide(daily_info_reward_.name,wide_name,ARRAYSIZE(wide_name));
+    SetTextColor(dc,blue);
+    DrawTextW(dc,wide_name,-1,&name,DT_WORDBREAK|DT_NOPREFIX|DT_END_ELLIPSIS);
+    SelectObject(dc,normal);
+
+    RECT restrictions={109,78,DAILY_INFO_W-12,126};
+    daily_bevel(dc,restrictions,RGB(234,241,249),shadow,light);
+    RECT binding={114,81,DAILY_INFO_W-17,101}, duration={114,102,DAILY_INFO_W-17,123};
+    if (daily_info_reward_.metadata_known) {
+        char binding_text[64], duration_value[64], duration_text[80];
+        wsprintfA(binding_text,"Binding: %s",hro_daily_bound_name(daily_info_reward_.bound));
+        hro_daily_duration_text(daily_info_reward_.duration,duration_value,sizeof(duration_value));
+        wsprintfA(duration_text,"%s: %s",daily_info_reward_.duration?"Rental":"Duration",duration_value);
+        daily_text(dc,binding,binding_text,blue,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+        daily_text(dc,duration,duration_text,daily_info_reward_.duration?RGB(142,84,29):ink,
+            DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+    } else {
+        RECT unavailable={114,81,DAILY_INFO_W-17,123};
+        daily_text(dc,unavailable,"Reward binding and rental not available.",RGB(102,111,125),DT_LEFT|DT_WORDBREAK);
+    }
+
+    /* This is only the normal-player restriction known from the configured
+     * account/character binding or rental, not a fabricated base-item list.
+     * Administrative trade permissions may bypass these restrictions. */
+    if (daily_info_reward_.metadata_known &&
+        (daily_info_reward_.duration ||
+         daily_info_reward_.bound==HRO_DAILY_BOUND_ACCOUNT ||
+         daily_info_reward_.bound==HRO_DAILY_BOUND_CHAR)) {
+        RECT movement={13,132,DAILY_INFO_W-13,153};
+        daily_text(dc,movement,"Players: cannot drop or trade.",ink,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+    }
+    RECT paper={11,160,DAILY_INFO_W-11,445};
+    daily_bevel(dc,paper,RGB(253,253,250),shadow,light);
+    RECT viewport=daily_info_viewport();
+    int height=daily_info_layout(dc,viewport.right-viewport.left);
+    int visible=viewport.bottom-viewport.top;
+    daily_info_max_scroll_=height>visible?height-visible:0;
+    if (daily_info_scroll_>daily_info_max_scroll_) daily_info_scroll_=daily_info_max_scroll_;
+    int saved=SaveDC(dc);
+    if (saved) {
+        IntersectClipRect(dc,viewport.left,viewport.top,viewport.right,viewport.bottom);
+        for (int i=0;i<daily_info_run_count_;++i) {
+            DailyInfoRun* r=&daily_info_runs_[i];
+            int x=viewport.left+r->x, y=viewport.top+r->y-daily_info_scroll_;
+            if (y+daily_info_line_height_<=viewport.top || y>=viewport.bottom) continue;
+            if (!r->count) {
+                RECT separator={viewport.left,y+daily_info_line_height_/2,viewport.right,y+daily_info_line_height_/2+1};
+                fill_color(dc,separator,RGB(128,142,156)); continue;
+            }
+            unsigned char link=daily_info_text_.link[r->start];
+            uint32_t rgb=daily_info_text_.color[r->start];
+            SetTextColor(dc,link?RGB(31,83,151):RGB((rgb>>16)&255,(rgb>>8)&255,rgb&255));
+            TextOutW(dc,x,y,daily_info_text_.text+r->start,r->count);
+            if (link) {
+                RECT underline={x,y+daily_info_line_height_-3,x+r->width,y+daily_info_line_height_-2};
+                fill_color(dc,underline,RGB(31,83,151));
+            }
+        }
+        RestoreDC(dc,saved);
+    }
+    RECT track={DAILY_INFO_SCROLL_X,DAILY_INFO_TRACK_TOP,DAILY_INFO_SCROLL_X+16,DAILY_INFO_TRACK_BOTTOM};
+    daily_bevel(dc,track,RGB(216,228,241),shadow,light);
+    int track_height=track.bottom-track.top-2;
+    int thumb_height=daily_info_max_scroll_?track_height*visible/(visible+daily_info_max_scroll_):track_height;
+    if (thumb_height<12) thumb_height=12;
+    int offset=daily_info_max_scroll_?(track_height-thumb_height)*daily_info_scroll_/daily_info_max_scroll_:0;
+    RECT thumb={track.left+1,track.top+1+offset,track.right-1,track.top+1+offset+thumb_height};
+    daily_gradient(dc,thumb,light,RGB(167,199,230));
+    daily_edges(dc,thumb,light,shadow);
+    RECT up=daily_info_up_rect(), down=daily_info_down_rect();
+    daily_bevel(dc,up,RGB(227,237,247),light,shadow);
+    daily_bevel(dc,down,RGB(227,237,247),light,shadow);
+    daily_text(dc,up,"^",daily_info_max_scroll_?blue:shadow,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    daily_text(dc,down,"v",daily_info_max_scroll_?blue:shadow,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    if (daily_info_text_.nav_count) {
+        RECT status={13,448,DAILY_INFO_W-13,467};
+        SetTextColor(dc,blue);
+        DrawTextW(dc,daily_info_status_[0]?daily_info_status_:L"Click an NPC link to copy its location.",-1,
+            &status,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);
+    }
+    SelectObject(dc,previous);
+    DeleteObject(heading); DeleteObject(normal);
+}
+
+static LRESULT CALLBACK daily_info_window_proc(HWND window, UINT message, WPARAM w, LPARAM l) {
+	if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+	if (message == WM_CLOSE || (message == WM_KEYDOWN && w == VK_ESCAPE)) {
+		daily_info_close(); return 0;
+	}
+	if (message == WM_MOUSEWHEEL) {
+		daily_info_scroll(-GET_WHEEL_DELTA_WPARAM(w)*36/WHEEL_DELTA); return 0;
+	}
+	if (message == WM_SETCURSOR && LOWORD(l)==HTCLIENT) {
+		POINT cursor; RECT area;
+		GetCursorPos(&cursor); ScreenToClient(window,&cursor); GetClientRect(window,&area);
+		int link=area.right>0 && area.bottom>0 ?
+			daily_info_link_at(cursor.x*DAILY_INFO_W/area.right,cursor.y*DAILY_INFO_H/area.bottom):0;
+		SetCursor(LoadCursor(NULL,link?IDC_HAND:IDC_ARROW)); return TRUE;
+	}
+	if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP) {
+		RECT area; GetClientRect(window,&area);
+		if (!area.right || !area.bottom) return 0;
+		int x = (int)(short)LOWORD(l)*DAILY_INFO_W/area.right;
+		int y = (int)(short)HIWORD(l)*DAILY_INFO_H/area.bottom;
+		if (message == WM_LBUTTONDOWN) {
+			daily_info_position_.swallow_up = 0;
+			daily_drag_begin(window,&daily_info_position_,x,y,daily_info_close_rect());
+			return 0;
+		}
+		if (daily_info_position_.swallow_up) {
+			daily_info_position_.swallow_up = 0;
+			daily_drag_end(window,&daily_info_position_);
+			return 0;
+		}
+		if (daily_hit(daily_info_close_rect(),x,y)) daily_info_close();
+		else if (daily_hit(daily_info_up_rect(),x,y)) daily_info_scroll(-36);
+		else if (daily_hit(daily_info_down_rect(),x,y)) daily_info_scroll(36);
+		else if (x >= DAILY_INFO_SCROLL_X && x < DAILY_INFO_SCROLL_X+16 && y >= DAILY_INFO_TRACK_TOP &&
+			y < DAILY_INFO_TRACK_BOTTOM && daily_info_max_scroll_) {
+			int target = (y-DAILY_INFO_TRACK_TOP)*daily_info_max_scroll_/(DAILY_INFO_TRACK_BOTTOM-DAILY_INFO_TRACK_TOP-1);
+			daily_info_scroll(target-daily_info_scroll_);
+		} else {
+			int link=daily_info_link_at(x,y);
+			if (link) daily_info_copy_location(link);
+		}
+		return 0;
+	}
+	if (message == WM_ERASEBKGND) return 1;
+	if (message == WM_PAINT) {
+		PAINTSTRUCT paint; HDC dc = BeginPaint(window,&paint);
+		RECT area; GetClientRect(window,&area);
+		HDC buffer = CreateCompatibleDC(dc);
+		HBITMAP bitmap = CreateCompatibleBitmap(dc,area.right,area.bottom);
+		if (buffer && bitmap) {
+			HBITMAP previous = (HBITMAP)SelectObject(buffer,bitmap);
+			SetMapMode(buffer,MM_ANISOTROPIC);
+			SetWindowExtEx(buffer,DAILY_INFO_W,DAILY_INFO_H,NULL);
+			SetViewportExtEx(buffer,area.right,area.bottom,NULL);
+			daily_info_paint(buffer);
+			SetMapMode(buffer,MM_TEXT);
+			BitBlt(dc,0,0,area.right,area.bottom,buffer,0,0,SRCCOPY);
+			SelectObject(buffer,previous);
+		}
+		if (bitmap) DeleteObject(bitmap);
+		if (buffer) DeleteDC(buffer);
+		EndPaint(window,&paint); return 0;
+	}
+	return DefWindowProcA(window,message,w,l);
+}
+
+static void daily_info_update_window(void) {
+	if (!daily_info_window_ || !daily_info_open_) return;
+	AcquireSRWLockShared(&daily_lock_);
+	int valid = daily_visible_ && daily_generation_ == daily_info_generation_;
+	ReleaseSRWLockShared(&daily_lock_);
+	if (!valid) { daily_info_close(); return; }
+	if (!IsWindowVisible(daily_window_)) {
+		daily_drag_end(daily_info_window_,&daily_info_position_);
+		if (IsWindowVisible(daily_info_window_)) ShowWindow(daily_info_window_,SW_HIDE);
+		return;
+	}
+	RECT calendar, client; POINT origin = {0,0};
+	GetWindowRect(daily_window_,&calendar);
+	GetClientRect(game_,&client); ClientToScreen(game_,&origin);
+	int width = (calendar.right-calendar.left)*DAILY_INFO_W/DAILY_W;
+	int height = (calendar.right-calendar.left)*DAILY_INFO_H/DAILY_W;
+	if (height>client.bottom && client.bottom>0) {
+		height=client.bottom;
+		width=height*DAILY_INFO_W/DAILY_INFO_H;
+	}
+	if (width>client.right && client.right>0) {
+		width=client.right;
+		height=width*DAILY_INFO_H/DAILY_INFO_W;
+	}
+	if (width<1 || height<1) return;
+	int x = calendar.right+4, y = calendar.top;
+	/* On small game windows keep the detail inside the viewport, even if
+	 * it has to overlap part of the calendar. */
+	if (x+width > origin.x+client.right)
+		x = calendar.left-4-width >= origin.x ? calendar.left-4-width : origin.x+client.right-width;
+	daily_drag_poll(daily_info_window_,&daily_info_position_,origin);
+	daily_constrain_position(&daily_info_position_,origin,client.right,client.bottom,width,height,&x,&y);
+	RECT current; GetWindowRect(daily_info_window_,&current);
+	if (!IsWindowVisible(daily_info_window_) || current.left != x || current.top != y ||
+		current.right-current.left != width || current.bottom-current.top != height) {
+		SetWindowPos(daily_info_window_,HWND_TOPMOST,x,y,width,height,
+			SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_SHOWWINDOW);
+		InvalidateRect(daily_info_window_,NULL,FALSE);
+	} else {
+		/* The calendar can be re-raised over this popup even when both
+		 * rectangles and WS_VISIBLE have not changed. Restore the actual
+		 * stacking after the calendar update, only in the game foreground. */
+		HWND foreground = GetForegroundWindow();
+		DWORD pid = 0;
+		if (foreground) GetWindowThreadProcessId(foreground,&pid);
+		int topmost = (GetWindowLongPtrA(daily_info_window_,GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+		if (pid == GetCurrentProcessId() &&
+			(!topmost || !daily_is_above_window(daily_info_window_,daily_window_) ||
+			 !daily_is_above_window(daily_info_window_,game_))) {
+			SetWindowPos(daily_info_window_,HWND_TOPMOST,0,0,0,0,
+				SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_NOSENDCHANGING);
+		}
+	}
+}
+
+static void daily_paint(HDC dc) {
+	HroDailyCatalog view;
+	int pending, result;
+	unsigned long generation;
+	AcquireSRWLockShared(&daily_lock_);
+	view = daily_current_;
+	pending = daily_pending_; result = daily_result_;
+	generation = daily_generation_;
+	ReleaseSRWLockShared(&daily_lock_);
+
+	if (daily_painted_generation_ != generation) {
+		daily_painted_generation_ = generation;
+		daily_selected_ = view.claimed < view.eligible ? (int)view.claimed : (int)view.eligible - 1;
+		for (int i = 0; i < HRO_DAILY_MAX; ++i) {
+			const HroDailyReward* reward = &view.rewards[i];
+			if (daily_icon_ids_[i] != reward->id || strcmp(daily_icon_resources_[i], reward->resource)) {
+				if (daily_icons_[i]) DeleteObject(daily_icons_[i]);
+				daily_icons_[i] = NULL;
+				daily_icon_attempted_[i] = 0;
+				daily_icon_ids_[i] = reward->id;
+				lstrcpynA(daily_icon_resources_[i], reward->resource, sizeof(daily_icon_resources_[i]));
+			}
+		}
+	}
+	/* Reuse the official slot art from existing data/GRFs, not the native
+	 * fixed calendar background. The independent 8-column layout supports 31. */
+	if (!daily_slots_attempted_) {
+		daily_slots_attempted_ = 1;
+		daily_slots_[0] = daily_load_slot("bt_slot_a.bmp");
+		daily_slots_[1] = daily_load_slot("bt_slot_b.bmp");
+	}
+	/* Limit GRF lookups per paint to avoid a 31-icon synchronous stall. */
+	int budget = 1;
+	for (int i = 0; i < (int)view.total && budget; ++i) {
+		if (!daily_icon_attempted_[i]) {
+			daily_icon_attempted_[i] = 1;
+			daily_icons_[i] = load_item_image((int)view.rewards[i].id, view.rewards[i].resource);
+			--budget;
+		}
+	}
+
+	const COLORREF ink = RGB(36, 45, 59), muted = RGB(102, 111, 125);
+	const COLORREF light = RGB(255,255,255), shadow = RGB(125,144,167);
+	const COLORREF blue = RGB(46,81,124);
+	RECT panel = {0, 0, DAILY_W, DAILY_H};
+	daily_bevel(dc, panel, RGB(180,198,219), RGB(245,249,255), RGB(66,86,113));
+	RECT frame = {2,2,DAILY_W-2,DAILY_H-2};
+	daily_bevel(dc, frame, RGB(223,233,246), light, shadow);
+	RECT header = {4,4,DAILY_W-4,26};
+	daily_gradient(dc, header, RGB(222,237,251), RGB(144,179,214));
+	daily_edges(dc, header, RGB(249,252,255), RGB(90,119,155));
+	RECT body = {7,29,DAILY_W-7,DAILY_H-7};
+	daily_bevel(dc, body, RGB(244,246,250), RGB(120,146,178), light);
+	SetBkMode(dc, TRANSPARENT);
+
+	/* Crisp, small Windows game typography rather than a modern app shell. */
+	HFONT heading = CreateFontA(-13,0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
+		NONANTIALIASED_QUALITY,DEFAULT_PITCH,"Tahoma");
+	HFONT normal = CreateFontA(-12,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
+		NONANTIALIASED_QUALITY,DEFAULT_PITCH,"Tahoma");
+	HFONT small = CreateFontA(-11,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
+		NONANTIALIASED_QUALITY,DEFAULT_PITCH,"Tahoma");
+	HFONT previous = (HFONT)SelectObject(dc, heading);
+	RECT title = {12,5,490,24};
+	daily_text(dc, title, "Daily Attendance", RGB(34,59,94), DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+	SelectObject(dc, small);
+	RECT close = daily_close_rect();
+	daily_gradient(dc, close, RGB(255,255,255), RGB(191,213,233));
+	daily_edges(dc, close, light, RGB(91,115,146));
+	daily_text(dc, close, "x", blue, DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+
+	char line[160];
+	static const char* months[] = {"January","February","March","April","May","June",
+		"July","August","September","October","November","December"};
+	unsigned month = view.date/100%100;
+	SelectObject(dc, heading);
+	wsprintfA(line, "%s %04u", month >= 1 && month <= 12 ? months[month-1] : "",
+		view.date/10000);
+	RECT date = {16,32,300,49};
+	daily_text(dc, date, line, blue, DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+	SelectObject(dc, small);
+	wsprintfA(line, "Ends %04u-%02u-%02u",view.end/10000,view.end/100%100,view.end%100);
+	RECT period = {16,49,300,63};
+	daily_text(dc, period, line, muted, DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+	wsprintfA(line, "Collected  %u / %u", view.claimed, view.eligible);
+	RECT progress = {316,32,504,48};
+	daily_text(dc, progress, line, blue, DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
+	RECT track = {342,51,504,61};
+	daily_bevel(dc, track, RGB(212,224,237), RGB(127,149,174), light);
+	if (view.eligible && view.claimed) {
+		RECT bar = {344,53,344+158*(int)view.claimed/(int)view.eligible,59};
+		if (bar.right > bar.left)
+			daily_gradient(dc,bar,RGB(167,209,187),RGB(73,146,119));
+	}
+
+	RECT grid = {11,69,DAILY_W-11,303};
+	daily_bevel(dc, grid, RGB(216,228,241), RGB(137,160,186), light);
+	for (int i = 0; i < (int)view.total; ++i) {
+		RECT cell = daily_cell(i);
+		int claimed = i < (int)view.claimed;
+		int unavailable = i >= (int)view.eligible;
+		int next = i == (int)view.claimed && view.can_claim;
+		int selected = i == daily_selected_;
+		COLORREF outline = selected ? RGB(153,115,57) : next ? RGB(67,109,160) :
+			claimed ? RGB(110,157,129) : RGB(149,164,183);
+		COLORREF face = unavailable ? RGB(225,229,234) : claimed ? RGB(225,241,231) :
+			next ? RGB(255,249,219) : RGB(250,250,247);
+		fill_color(dc,cell,outline);
+		RECT inner = {cell.left+1,cell.top+1,cell.right-1,cell.bottom-1};
+		daily_bevel(dc, inner, face, RGB(255,255,255), RGB(203,210,218));
+
+		SelectObject(dc, small);
+		wsprintfA(line, "Day %d", i+1);
+		RECT label = {cell.left+2,cell.top+1,cell.right-2,cell.top+14};
+		daily_text(dc,label,line,ink,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+
+		/* Keep inventory images at their original resolution, over the
+		 * existing attendance slot texture. Missing graphics stay explicit. */
+		RECT artwork = {cell.left+12,cell.top+14,cell.right-12,cell.top+41};
+		daily_bitmap(dc, daily_slots_[next ? 1 : 0], artwork, 0);
+		if (daily_icons_[i]) daily_bitmap(dc, daily_icons_[i], artwork, 1);
+		else if (daily_icon_attempted_[i])
+			daily_text(dc, artwork, "?", muted, DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+		wsprintfA(line, "x%u", view.rewards[i].amount);
+		SIZE qty_size = {0,0};
+		GetTextExtentPoint32A(dc,line,lstrlenA(line),&qty_size);
+		int qty_left = cell.right-3-qty_size.cx-1;
+		if (qty_left < cell.left+2) qty_left = cell.left+2;
+		RECT qty = {qty_left,cell.top+28,cell.right-3,cell.top+41};
+		SetBkColor(dc,face);
+		SetBkMode(dc,OPAQUE);
+		daily_text(dc,qty,line,ink,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
+		SetBkMode(dc,TRANSPARENT);
+		RECT state = {cell.left+2,cell.top+41,cell.right-2,cell.bottom-1};
+		daily_text(dc,state,unavailable?"N/A":claimed?"Claimed":next?"Ready":"Locked",
+			unavailable?muted:claimed?RGB(49,113,73):next?RGB(134,88,27):muted,
+			DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+	}
+
+	SelectObject(dc, normal);
+	RECT detail = {11,308,DAILY_W-11,330};
+	daily_bevel(dc, detail, RGB(253,253,250), RGB(163,180,201), light);
+	if (daily_selected_ >= 0 && daily_selected_ < (int)view.total) {
+		const HroDailyReward* selected = &view.rewards[daily_selected_];
+		wsprintfA(line, "Day %d: %s  x%u", daily_selected_ + 1, selected->name, selected->amount);
+		RECT name = {17,309,DAILY_W-17,329};
+		daily_text(dc, name, line, ink, DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+	}
+	const char* status = pending ? "Collecting your reward..." :
+		result == 1 ? "Reward collected!" :
+		result == 2 ? "Free inventory space or weight, then retry." :
+		result == 3 ? "Reopen Attendance Check to refresh." :
+		result == 4 ? "Could not save your progress. Try again." :
+		result == 5 ? "No confirmation. Reopen Attendance Check." :
+		view.claimed >= view.eligible ? "All available rewards collected!" :
+		view.can_claim ? "One reward per account per day." : "Today's reward has already been collected.";
+	RECT status_box = {16,339,357,367};
+	SelectObject(dc, small);
+	daily_text(dc,status_box,status,result == 1 ? RGB(42,112,74) : ink,
+		DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+
+	RECT claim = daily_claim_rect();
+	int enabled = view.can_claim && !pending;
+	daily_gradient(dc, claim, enabled ? RGB(252,254,255) : RGB(237,239,242),
+		enabled ? RGB(167,199,230) : RGB(200,206,214));
+	daily_edges(dc, claim, light, enabled ? RGB(79,110,153) : RGB(151,160,173));
+	RECT inset = {claim.left+1,claim.top+1,claim.right-1,claim.bottom-1};
+	daily_edges(dc, inset, enabled ? RGB(234,244,253) : RGB(244,246,248),
+		enabled ? RGB(147,175,207) : RGB(210,215,223));
+	SelectObject(dc, heading);
+	daily_text(dc,claim,pending?"Please wait...":"Claim Reward",enabled ? blue : muted,
+		DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+	SelectObject(dc, previous);
+	DeleteObject(heading); DeleteObject(normal); DeleteObject(small);
+	daily_painted_claimed_ = view.claimed;
+	daily_painted_can_claim_ = view.can_claim;
+	daily_painted_pending_ = pending;
+	daily_painted_result_ = result;
+}
+
+/* Once the existing item graphics are loaded, repaint on state changes
+ * instead of redrawing the entire bevelled calendar eight times a second. */
+static int daily_needs_repaint(void) {
+	AcquireSRWLockShared(&daily_lock_);
+	int total = (int)daily_current_.total;
+	int changed = daily_painted_generation_ != daily_generation_ ||
+		daily_painted_claimed_ != daily_current_.claimed ||
+		daily_painted_can_claim_ != daily_current_.can_claim ||
+		daily_painted_pending_ != daily_pending_ ||
+		daily_painted_result_ != daily_result_;
+	ReleaseSRWLockShared(&daily_lock_);
+	if (changed || !daily_slots_attempted_) return 1;
+	for (int i=0; i<total && i<HRO_DAILY_MAX; ++i)
+		if (!daily_icon_attempted_[i]) return 1;
+	return 0;
+}
+
+static LRESULT CALLBACK daily_window_proc(HWND window, UINT message, WPARAM w, LPARAM l) {
+	/* Deliver mouse clicks without activating this popup or taking focus
+	 * away from the DirectDraw game. */
+	if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+	if (message == WM_TIMER) {
+		if (IsWindowVisible(window) && daily_needs_repaint()) InvalidateRect(window, NULL, FALSE);
+		return 0;
+	}
+	if (message == WM_CLOSE || (message == WM_KEYDOWN && w == VK_ESCAPE)) {
+		daily_drag_end(window,&daily_position_);
+		daily_info_close(); daily_hide(); ShowWindow(window, SW_HIDE); return 0;
+	}
+	if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_RBUTTONUP) {
+		RECT area; GetClientRect(window, &area);
+		if (!area.right || !area.bottom) return 0;
+		int x = (int)(short)LOWORD(l) * DAILY_W / area.right;
+		int y = (int)(short)HIWORD(l) * DAILY_H / area.bottom;
+		if (message == WM_LBUTTONDOWN) {
+			daily_position_.swallow_up = 0;
+			daily_drag_begin(window,&daily_position_,x,y,daily_close_rect());
+			return 0;
+		}
+		if (message == WM_LBUTTONUP && daily_position_.swallow_up) {
+			daily_position_.swallow_up = 0;
+			daily_drag_end(window,&daily_position_);
+			return 0;
+		}
+		if (message == WM_LBUTTONUP && daily_hit(daily_close_rect(),x,y)) {
+			daily_info_close(); daily_hide(); ShowWindow(window, SW_HIDE); return 0;
+		}
+		if (message == WM_LBUTTONUP && daily_hit(daily_claim_rect(),x,y)) {
+			daily_claim(); InvalidateRect(window,NULL,FALSE); return 0;
+		}
+		AcquireSRWLockShared(&daily_lock_);
+		int total = (int)daily_current_.total;
+		ReleaseSRWLockShared(&daily_lock_);
+		for (int i=0; i<total && i<HRO_DAILY_MAX; ++i) {
+			if (daily_hit(daily_cell(i),x,y)) {
+				daily_selected_ = i;
+				if (message == WM_RBUTTONUP) daily_info_select(i);
+				InvalidateRect(window,NULL,FALSE);
+				break;
+			}
+		}
+		return 0;
+	}
+	if (message == WM_ERASEBKGND) return 1;
+	if (message == WM_PAINT) {
+		PAINTSTRUCT paint; HDC dc = BeginPaint(window, &paint);
+		RECT area; GetClientRect(window, &area);
+		HDC buffer = CreateCompatibleDC(dc);
+		HBITMAP bmp = CreateCompatibleBitmap(dc, area.right, area.bottom);
+		if (buffer && bmp) {
+			HBITMAP old = (HBITMAP)SelectObject(buffer, bmp);
+			SetMapMode(buffer, MM_ANISOTROPIC);
+			SetWindowExtEx(buffer, DAILY_W, DAILY_H, NULL);
+			SetViewportExtEx(buffer, area.right, area.bottom, NULL);
+			daily_paint(buffer);
+			SetMapMode(buffer, MM_TEXT);
+			BitBlt(dc,0,0,area.right,area.bottom,buffer,0,0,SRCCOPY);
+			SelectObject(buffer, old);
+		}
+		if (bmp) DeleteObject(bmp);
+		if (buffer) DeleteDC(buffer);
+		EndPaint(window,&paint); return 0;
+	}
+	return DefWindowProcA(window,message,w,l);
+}
+
+/* Win32 visibility is not the same thing as being in front. The game may
+ * raise its DirectDraw window without changing the popup's rectangle or
+ * WS_VISIBLE flag. Walk upward from the owner to check actual Z-order. */
+static int daily_is_above_game(void) {
+	return daily_is_above_window(daily_window_,game_);
+}
+
+static void daily_update_window(void) {
+	if (!daily_window_) return;
+	/* The requested/open state belongs exclusively to the server catalogue
+	 * and user close. Foreground transitions only affect presentation. */
+	HWND foreground = GetForegroundWindow();
+	DWORD pid = 0;
+	if (foreground) GetWindowThreadProcessId(foreground, &pid);
+	enum HroDailyFocus focus = !pid ? HRO_DAILY_FOCUS_UNKNOWN :
+		pid == GetCurrentProcessId() ? HRO_DAILY_FOCUS_GAME : HRO_DAILY_FOCUS_OTHER;
+	int requested = daily_is_open();
+	int owner_ready = IsWindow(game_) && IsWindowVisible(game_) && !IsIconic(game_);
+	int visible = IsWindowVisible(daily_window_);
+	if (!hro_daily_should_show(&daily_visibility_, requested, owner_ready, visible,
+		focus, (uint32_t)GetTickCount())) {
+		daily_drag_end(daily_window_,&daily_position_);
+		if (visible) ShowWindow(daily_window_, SW_HIDE);
+		return;
+	}
+	RECT client; POINT origin = {0,0};
+	GetClientRect(game_, &client); ClientToScreen(game_, &origin);
+	int width = client.right - 12 < DAILY_W ? client.right - 12 : DAILY_W;
+	int height = width * DAILY_H / DAILY_W;
+	if (height > client.bottom - 12) { height = client.bottom - 12; width = height * DAILY_W / DAILY_H; }
+	if (width < 240 || height < 180) {
+		daily_drag_end(daily_window_,&daily_position_);
+		if (visible) ShowWindow(daily_window_, SW_HIDE);
+		return;
+	}
+	int x = origin.x+(client.right-width)/2, y = origin.y+(client.bottom-height)/2;
+	daily_drag_poll(daily_window_,&daily_position_,origin);
+	daily_constrain_position(&daily_position_,origin,client.right,client.bottom,width,height,&x,&y);
+	RECT current; GetWindowRect(daily_window_, &current);
+	if (!visible || current.left != x || current.top != y ||
+		current.right-current.left != width || current.bottom-current.top != height) {
+		/* Match the proven layered Fishing/Album/Recipe Book presentation:
+		 * place above the game without activating/reordering the owner. */
+		SetWindowPos(daily_window_, HWND_TOPMOST, x, y, width, height,
+			SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+		InvalidateRect(daily_window_, NULL, FALSE);
+	} else if (focus == HRO_DAILY_FOCUS_GAME) {
+		/* Match the fishing HUD's continuous TOPMOST placement while the
+		 * game itself has focus. No move, resize, activation or repaint:
+		 * only restore stacking. If another HRO popup has focus, raise only
+		 * when the daily overlay has fallen behind the game. */
+		int game_foreground = foreground == game_ ||
+			(foreground && GetAncestor(foreground, GA_ROOT) == game_);
+		int topmost = (GetWindowLongPtrA(daily_window_, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+		/* Do not continuously raise the calendar over a visible description.
+		 * Restore the calendar if it actually falls behind the game; the
+		 * item popup's subsequent tick restores the group's stacking. */
+		int detail_visible = daily_info_open_ && IsWindowVisible(daily_info_window_);
+		int continuous_raise = game_foreground && !detail_visible;
+		if (hro_daily_should_raise(requested, owner_ready, visible, focus,
+			continuous_raise, continuous_raise || daily_is_above_game(), topmost)) {
+			SetWindowPos(daily_window_, HWND_TOPMOST, 0, 0, 0, 0,
+				SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+				SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+		}
+	}
+}
+#endif
