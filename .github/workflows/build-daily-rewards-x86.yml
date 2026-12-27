@@ -69,7 +69,9 @@ jobs:
           if (($flags -band 0x4140) -ne 0x4140) { throw 'CFG, ASLR or DEP missing from DLL characteristics' }
           $loadRva = [BitConverter]::ToUInt32($bytes, $opt + 96 + 10 * 8)
           $loadSize = [BitConverter]::ToUInt32($bytes, $opt + 96 + 10 * 8 + 4)
-          if ($loadSize -lt 92) { throw 'Missing CFG load configuration' }
+          # The PE32 directory size may remain 64 for XP compatibility;
+          # the structure's own Size field describes the modern CFG fields.
+          if ($loadRva -eq 0 -or $loadSize -lt 64) { throw 'Missing load configuration' }
           $section = $opt + [BitConverter]::ToUInt16($bytes, $pe + 20)
           $numSections = [BitConverter]::ToUInt16($bytes, $pe + 6)
           $guardOffset = -1
@@ -84,10 +86,15 @@ jobs:
             }
           }
           if ($guardOffset -lt 0 -or $guardOffset + 92 -gt $bytes.Length) { throw 'Invalid load configuration' }
+          $structureSize = [BitConverter]::ToUInt32($bytes, [int]$guardOffset)
+          if ($structureSize -lt 92) { throw 'Load configuration contains no CFG fields' }
           $guardFlags = [BitConverter]::ToUInt32($bytes, [int]($guardOffset + 88))
           $guardCount = [BitConverter]::ToUInt32($bytes, [int]($guardOffset + 84))
-          if (($guardFlags -band 0x500) -ne 0x500 -or $guardCount -eq 0) { throw 'CFG instrumentation or function table missing' }
+          if (($guardFlags -band 0x500) -ne 0x500 -or $guardCount -eq 0 -or
+              [BitConverter]::ToUInt32($bytes, [int]($guardOffset + 80)) -eq 0) { throw 'CFG instrumentation or function table missing' }
           Write-Host ("Verified: x86, CFG/ASLR/DEP, CFG instrumented, {0} function IDs." -f $guardCount)
+          dumpbin /loadconfig ddraw.dll
+          if ($LASTEXITCODE -ne 0) { throw 'dumpbin load configuration inspection failed' }
       - name: Confirm product and file version metadata
         shell: pwsh
         run: |
