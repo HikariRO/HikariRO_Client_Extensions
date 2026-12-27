@@ -21,6 +21,7 @@ typedef int (WSAAPI *WSARecvFn)(SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD,
 static HMODULE real_ddraw;
 static HINSTANCE extension_instance_;
 static INIT_ONCE ddraw_init_ = INIT_ONCE_STATIC_INIT;
+static volatile LONG hud_started_;
 static CreateFn real_create;
 static EnumFn real_enum;
 static RecvFn real_recv;
@@ -996,13 +997,14 @@ static int replace_imports(HMODULE module, size_t mapped_size, void* original, v
 
 static size_t client_image_size_;
 
-static void hook_recv(void) {
+static BOOL hook_recv(void) {
 	HMODULE ws = GetModuleHandleA("ws2_32.dll");
-	if (!ws) return;
+	if (!ws) return FALSE;
 	real_recv = (RecvFn)GetProcAddress(ws, "recv");
 	real_send = (SendFn)GetProcAddress(ws, "send");
 	real_closesocket = (CloseSocketFn)GetProcAddress(ws, "closesocket");
 	real_wsarecv = (WSARecvFn)GetProcAddress(ws, "WSARecv");
+	if (!real_recv || !real_send || !real_closesocket || !real_wsarecv) return FALSE;
 	int recv_count = 0, send_count = 0, wsarecv_count = 0;
 	HMODULE client = GetModuleHandleA(NULL);
 	char game_path[MAX_PATH];
@@ -1010,10 +1012,12 @@ static void hook_recv(void) {
 	char* slash = game_length && game_length < sizeof(game_path) ? strrchr(game_path, '\\') : NULL;
 	size_t game_root_length = slash ? (size_t)(slash - game_path + 1) : 0;
 	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
-	if (snapshot != INVALID_HANDLE_VALUE) {
+	if (snapshot == INVALID_HANDLE_VALUE) return FALSE;
+	{
 		MODULEENTRY32 entry = {0};
 		entry.dwSize = sizeof(entry);
-		if (Module32First(snapshot, &entry)) do {
+		if (!Module32First(snapshot, &entry)) { CloseHandle(snapshot); return FALSE; }
+		do {
 			if (entry.hModule == client) client_image_size_ = entry.modBaseSize;
 			/* The executable and its locally installed companion modules only.
 			 * Do not modify the proxy itself or Windows/third-party system DLLs. */
@@ -1030,6 +1034,7 @@ static void hook_recv(void) {
 	char message[96];
 	wsprintfA(message, "Network hooks installed: recv=%d, send=%d, WSARecv=%d.", recv_count, send_count, wsarecv_count);
 	log_line(message);
+	return client_image_size_ != 0;
 }
 
 static void hook_raghikari_recv_pointer(void) {
@@ -3140,8 +3145,14 @@ static LRESULT CALLBACK cooking_book_proc(HWND window, UINT message, WPARAM w, L
 
 static DWORD WINAPI hud_thread(void* unused) {
 	(void)unused;
-	hook_recv();
+	/* The loader may still be finishing the client's startup. Handle a
+	 * transient module-snapshot failure without removing image bounds. */
+	for (int attempt = 0; attempt < 20; ++attempt) {
+		if (hook_recv()) break;
+		Sleep(100);
+	}
 	while (!game_) {
+		hook_raghikari_recv_pointer();
 		EnumWindows(find_window, (LPARAM)&game_);
 		Sleep(100);
 	}
@@ -3308,6 +3319,22 @@ static DWORD WINAPI hud_thread(void* unused) {
 	}
 }
 
+/* Some HikariRO render modes load the proxy but never call a DirectDraw
+ * export. The process-lifetime HUD must start on attach in those modes too.
+ * The entry point only schedules the thread; no waits or DLL loads occur
+ * there. Windows serializes thread attach notifications with DllMain, so the
+ * worker does its real initialization after the loader returns. */
+static BOOL start_hud_worker(void) {
+	if (InterlockedCompareExchange(&hud_started_, 1, 0) != 0) return TRUE;
+	HANDLE worker = CreateThread(NULL, 0, hud_thread, NULL, 0, NULL);
+	if (!worker) {
+		InterlockedExchange(&hud_started_, 0);
+		return FALSE;
+	}
+	CloseHandle(worker);
+	return TRUE;
+}
+
 static BOOL CALLBACK initialize_ddraw(PINIT_ONCE once, PVOID parameter, PVOID* context) {
 	(void)once; (void)parameter; (void)context;
 	char system[MAX_PATH], path[MAX_PATH];
@@ -3322,13 +3349,10 @@ static BOOL CALLBACK initialize_ddraw(PINIT_ONCE once, PVOID parameter, PVOID* c
 	real_ddraw = module;
 	real_create = create;
 	real_enum = enumerate;
-	HANDLE worker = CreateThread(NULL, 0, hud_thread, NULL, 0, NULL);
-	if (!worker) {
-		real_ddraw = NULL; real_create = NULL; real_enum = NULL;
-		FreeLibrary(module); return FALSE;
-	}
-	CloseHandle(worker);
-	log_line("HRO Client Extensions V27.2.4 initialized.");
+	/* Retry only if attach could not create the worker. The forwarder itself
+	 * remains independent of the UI's lifecycle. */
+	start_hud_worker();
+	log_line("HRO Client Extensions V27.2.5 initialized.");
 	return TRUE;
 }
 
@@ -3346,7 +3370,9 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
 	(void)reserved;
 	if (reason == DLL_PROCESS_ATTACH) {
 		extension_instance_ = instance;
-		DisableThreadLibraryCalls(instance);
+		/* /MT needs CRT thread notifications. No loader-lock waits, no
+		 * LoadLibrary and no actual hook/window setup in DllMain. */
+		start_hud_worker();
 	}
 	return TRUE;
 }
