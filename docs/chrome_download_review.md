@@ -1,5 +1,44 @@
 # Chrome Safe Browsing download warning — review request
 
+## Current incident — 27 December 2026
+
+**Submitted.** The Google Safe Browsing report form 
+(https://safebrowsing.google.com/safebrowsing/report_error/?hl=en)
+displayed `Submission was successful.` after submission of the following URL
+and details. This is acknowledgment of receipt, **not** a clearance,
+reclassification, case identifier, guaranteed reply, or finding of a false
+positive. The form is a URL-reporting channel; the artifact may require
+a GitHub account to download. No temporary signed download URL, credentials,
+or binary sample was supplied.
+
+- Artifact ID: 17964375823
+- Exact reported URL: https://github.com/HikariRO/HikariRO_Client_Extensions/actions/runs/52079482415/artifacts/17964375823
+- Version: 27.2.3.0
+- Report type: This page is safe (suspected incorrect download warning, not broad site whitelisting)
+- Source: https://github.com/HikariRO/HikariRO_Client_Extensions/commit/3039840aecaf18c18f30ffec635da0e40fec0c91
+- ZIP SHA-256: `f4b4dc82425ee182dee3c8c55a107e0ae75415396d6a74d7b64c1933aa9dc484`
+- DLL SHA-256: `9c4a2c0c8ef401f0c3841d336955dde083bc4d24f0bb9a8abd510215055f9c89`
+
+Exact additional details sent (788 characters):
+
+> Chrome on Windows blocks HikariRO-Attendance-ddraw-x86.zip (v27.2.3.0) with the red 'This file is dangerous' warning. Please review this specific download, not the entire site. ZIP SHA-256: f4b4dc82425ee182dee3c8c55a107e0ae75415396d6a74d7b64c1933aa9dc484. DLL SHA-256: 9c4a2c0c8ef401f0c3841d336955dde083bc4d24f0bb9a8abd510215055f9c89. Source commit: 3039840aecaf18c18f30ffec635da0e40fec0c91 (HikariRO/HikariRO_Client_Extensions). GitHub Actions run 52079482415 verified provenance and Defender/ClamAV reported no detections. This unsigned DirectDraw proxy displays game UI and copies NPC coordinates on click. Static review found no evidence of malicious payload; code hardening remains planned. Artifact access may require GitHub sign-in. Please advise how to provide a sample if needed.
+
+See [technical audit of 27.2.3.0](attendance_security_audit_27.2.3.md)
+for independent static inspection, code review, and sanitizer tests. Keep
+the original artifact available for the review. Do not alter the
+payload, repackage it to avoid detection, or distribute it while flagged.
+If Google requires a sample, use the authorized official review channel.
+Current tests cannot establish the binary is completely safe. No signing
+certificate has been purchased.
+
+---
+
+## Historical incident — 26 December 2026
+
+The earlier report below was prepared but not submitted. Its hashes and
+observations refer to a different build; they must not be used to
+identify the current download.
+
 Status: **prepared, not submitted**. The warning was observed in the affected
 user's Chrome browser. The repository is public, but the file is a GitHub
 Actions artifact, not a download hosted on our own verified website.
@@ -53,3 +92,4 @@ The current test build workflow now includes a product version resource,
 a SHA-256 manifest, GitHub build provenance, and automated Defender and
 ClamAV checks. This improves verification of new builds; it does not change
 the old artifact and is not an assertion that Google has cleared it.
+
