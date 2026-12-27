@@ -175,11 +175,11 @@ static int daily_is_above_window(HWND above, HWND below) {
 /* Item information is independent of the claim and uses the installed
  * itemInfo description. It never requests an item from the map-server. */
 #define DAILY_INFO_W 324
-#define DAILY_INFO_H 454
-#define DAILY_INFO_TRACK_TOP 162
-#define DAILY_INFO_TRACK_BOTTOM 402
-#define DAILY_INFO_TEXT_TOP 145
-#define DAILY_INFO_TEXT_BOTTOM 420
+#define DAILY_INFO_H 475
+#define DAILY_INFO_TRACK_TOP 183
+#define DAILY_INFO_TRACK_BOTTOM 423
+#define DAILY_INFO_TEXT_TOP 166
+#define DAILY_INFO_TEXT_BOTTOM 441
 #define DAILY_INFO_SCROLL_X (DAILY_INFO_W-27)
 static HWND daily_info_window_;
 static int daily_info_open_, daily_info_index_, daily_info_scroll_, daily_info_max_scroll_;
@@ -438,7 +438,17 @@ static void daily_info_paint(HDC dc) {
         daily_text(dc,unavailable,"Reward binding and rental not available.",RGB(102,111,125),DT_LEFT|DT_WORDBREAK);
     }
 
-    RECT paper={11,139,DAILY_INFO_W-11,424};
+    /* This is only the normal-player restriction known from the configured
+     * account/character binding or rental, not a fabricated base-item list.
+     * Administrative trade permissions may bypass these restrictions. */
+    if (daily_info_reward_.metadata_known &&
+        (daily_info_reward_.duration ||
+         daily_info_reward_.bound==HRO_DAILY_BOUND_ACCOUNT ||
+         daily_info_reward_.bound==HRO_DAILY_BOUND_CHAR)) {
+        RECT movement={13,132,DAILY_INFO_W-13,153};
+        daily_text(dc,movement,"Players: cannot drop or trade.",ink,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+    }
+    RECT paper={11,160,DAILY_INFO_W-11,445};
     daily_bevel(dc,paper,RGB(253,253,250),shadow,light);
     RECT viewport=daily_info_viewport();
     int height=daily_info_layout(dc,viewport.right-viewport.left);
@@ -482,7 +492,7 @@ static void daily_info_paint(HDC dc) {
     daily_text(dc,up,"^",daily_info_max_scroll_?blue:shadow,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
     daily_text(dc,down,"v",daily_info_max_scroll_?blue:shadow,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
     if (daily_info_text_.nav_count) {
-        RECT status={13,427,DAILY_INFO_W-13,446};
+        RECT status={13,448,DAILY_INFO_W-13,467};
         SetTextColor(dc,blue);
         DrawTextW(dc,daily_info_status_[0]?daily_info_status_:L"Click an NPC link to copy its location.",-1,
             &status,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);

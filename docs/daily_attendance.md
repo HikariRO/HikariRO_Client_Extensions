@@ -124,8 +124,11 @@ BMP if installed, falling back to its inventory icon at native size. The
 preview retains its independent drag/scroll/foreground behavior and keeps
 server-configured binding and rental duration visible above the description.
 The base item's weight and other details are rendered when present in the
-local description. It does not invent the native viewer's additional
-instance-specific move restrictions.
+local description. For account/character bound or rental rewards it also
+shows the normal-player no-drop/no-trade restriction (GM permissions can
+override it). It does not invent the native viewer's additional
+instance-specific move restrictions. If the rich reader cannot parse a local
+description, the previous text lookup remains available.
 
 Valid NAVI labels are colored/underlined. Clicking a label copies the
 validated map and coordinates as plain text and shows the destination.

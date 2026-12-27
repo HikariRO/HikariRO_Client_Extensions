@@ -1835,6 +1835,9 @@ static BOOL find_daily_item_description(uint32_t id, char* output, int output_le
 	load_english_item_info();
 	if (hro_preview_lua_description((const char*)english_item_info_table_,
 		english_item_info_table_size_, id, output, (size_t)output_length)) return TRUE;
+	/* Retain the previous local-text lookup for formats the richer
+	 * non-executing reader does not support. */
+	if (find_item_description_lua((int)id, output, output_length)) return TRUE;
 	return find_legacy_item_description((int)id, output, output_length, TRUE);
 }
 
