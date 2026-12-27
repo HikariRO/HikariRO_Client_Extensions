@@ -38,13 +38,56 @@ jobs:
           cl /nologo /std:c11 /W3 tests\item_preview_test.c /Fe:item_preview_test.exe
           if errorlevel 1 exit /b 1
           item_preview_test.exe
+      - name: Test resource validation and portable security regressions
+        shell: cmd
+        run: |
+          cl /nologo /std:c11 /W3 tests\security_resource_test.c /Fe:security_resource_test.exe
+          if errorlevel 1 exit /b 1
+          security_resource_test.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c11 /W3 tests\security_portable_audit.c /Fe:security_portable_audit.exe
+          if errorlevel 1 exit /b 1
+          security_portable_audit.exe
       - name: Build x86 DLL with HikariRO version resource
         shell: cmd
         run: |
           cd HRO_Fishing_UI
           rc /nologo /fo ddraw_version.res ddraw_version.rc
           if errorlevel 1 exit /b 1
-          cl /nologo /O2 /LD /MT /W3 ddraw.c miniz.c miniz_tdef.c miniz_tinfl.c miniz_zip.c ddraw_version.res /link /DEF:ddraw.def /OUT:..\ddraw.dll user32.lib gdi32.lib msimg32.lib ws2_32.lib
+          cl /nologo /O2 /LD /MT /W3 /guard:cf ddraw.c miniz.c miniz_tdef.c miniz_tinfl.c miniz_zip.c ddraw_version.res /link /GUARD:CF /DYNAMICBASE /NXCOMPAT /DEF:ddraw.def /OUT:..\ddraw.dll user32.lib gdi32.lib msimg32.lib ws2_32.lib
+      - name: Verify x86 PE mitigations (CFG, ASLR, DEP)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'ddraw.dll').Path)
+          $pe = [BitConverter]::ToInt32($bytes, 60)
+          $opt = $pe + 24
+          if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x14c -or
+              [BitConverter]::ToUInt16($bytes, $opt) -ne 0x10b) { throw 'Expected an x86 PE32 DLL' }
+          $flags = [BitConverter]::ToUInt16($bytes, $opt + 70)
+          if (($flags -band 0x4140) -ne 0x4140) { throw 'CFG, ASLR or DEP missing from DLL characteristics' }
+          $loadRva = [BitConverter]::ToUInt32($bytes, $opt + 96 + 10 * 8)
+          $loadSize = [BitConverter]::ToUInt32($bytes, $opt + 96 + 10 * 8 + 4)
+          if ($loadSize -lt 92) { throw 'Missing CFG load configuration' }
+          $section = $opt + [BitConverter]::ToUInt16($bytes, $pe + 20)
+          $numSections = [BitConverter]::ToUInt16($bytes, $pe + 6)
+          $guardOffset = -1
+          for ($i = 0; $i -lt $numSections; $i++) {
+            $s = $section + 40 * $i
+            $va = [BitConverter]::ToUInt32($bytes, $s + 12)
+            $rawSize = [BitConverter]::ToUInt32($bytes, $s + 16)
+            $rawStart = [BitConverter]::ToUInt32($bytes, $s + 20)
+            if ($loadRva -ge $va -and ([long]$loadRva - $va + 92) -le $rawSize) {
+              $guardOffset = [long]$rawStart + $loadRva - $va
+              break
+            }
+          }
+          if ($guardOffset -lt 0 -or $guardOffset + 92 -gt $bytes.Length) { throw 'Invalid load configuration' }
+          $guardFlags = [BitConverter]::ToUInt32($bytes, [int]($guardOffset + 88))
+          $guardCount = [BitConverter]::ToUInt32($bytes, [int]($guardOffset + 84))
+          if (($guardFlags -band 0x500) -ne 0x500 -or $guardCount -eq 0) { throw 'CFG instrumentation or function table missing' }
+          Write-Host ("Verified: x86, CFG/ASLR/DEP, CFG instrumented, {0} function IDs." -f $guardCount)
       - name: Confirm product and file version metadata
         shell: pwsh
         run: |
@@ -184,7 +227,8 @@ jobs:
         run: |
           {
             echo "## Attendance x86 security checks"
-            echo "- Protocol tests: passed"
+            echo "- Protocol, preview and resource security tests: passed"
+            echo "- x86 Control Flow Guard, ASLR and DEP: verified"
             echo "- SHA-256 checks: passed"
             echo "- Microsoft Defender: no detection reported"
             echo "- ClamAV: no detection reported"

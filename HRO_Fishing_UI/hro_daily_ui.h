@@ -16,14 +16,7 @@ static uint32_t daily_painted_claimed_, daily_painted_can_claim_;
 static int daily_painted_pending_, daily_painted_result_;
 
 static HBITMAP daily_load_slot(const char* filename) {
-	char path[160];
-	wsprintfA(path, "data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\check_attendance\\%s", filename);
-	BYTE* bytes = NULL;
-	DWORD size = 0;
-	if (!load_client_file(path, &bytes, &size)) return NULL;
-	HBITMAP bitmap = bitmap_from_memory(bytes, size);
-	HeapFree(GetProcessHeap(), 0, bytes);
-	return bitmap;
+	return load_named_bitmap("data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\check_attendance\\", filename, "");
 }
 
 static void daily_bitmap(HDC dc, HBITMAP image, RECT bounds, int original_size) {

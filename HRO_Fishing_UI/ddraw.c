@@ -3,11 +3,13 @@
 #include <winsock2.h>
 #include <tlhelp32.h>
 #include <stdint.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
 #include "miniz.h"
 #include "hro_item_preview.h"
+#include "hro_resource_bounds.h"
 
 typedef HRESULT (WINAPI *CreateFn)(GUID*, void**, REFIID, void*);
 typedef HRESULT (WINAPI *EnumFn)(void*, void*, DWORD);
@@ -17,6 +19,8 @@ typedef int (WSAAPI *CloseSocketFn)(SOCKET);
 typedef int (WSAAPI *WSARecvFn)(SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD,
 	LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
 static HMODULE real_ddraw;
+static HINSTANCE extension_instance_;
+static INIT_ONCE ddraw_init_ = INIT_ONCE_STATIC_INIT;
 static CreateFn real_create;
 static EnumFn real_enum;
 static RecvFn real_recv;
@@ -904,32 +908,93 @@ static int WSAAPI hooked_wsarecv(SOCKET socket, LPWSABUF buffers, DWORD count,
 	}
 }
 
-static int replace_imports(HMODULE module, void* original, void* replacement) {
-	if (!module || !original) return 0;
+/* Read only committed, accessible regions of the mapped image. */
+static BOOL image_readable(const BYTE* base, size_t image_size, size_t offset, size_t length) {
+	if (!base || !hro_span(image_size, offset, length) ||
+		(uintptr_t)base > UINTPTR_MAX - image_size) return FALSE;
+	const BYTE* cursor = base + offset;
+	const BYTE* end = cursor + length;
+	while (cursor < end) {
+		MEMORY_BASIC_INFORMATION region;
+		if (VirtualQuery(cursor, &region, sizeof(region)) != sizeof(region) ||
+			region.AllocationBase != base || region.State != MEM_COMMIT ||
+			region.Type != MEM_IMAGE || (region.Protect & PAGE_GUARD)) return FALSE;
+		DWORD access = region.Protect & 0xff;
+		if (access != PAGE_READONLY && access != PAGE_READWRITE && access != PAGE_WRITECOPY &&
+			access != PAGE_EXECUTE_READ && access != PAGE_EXECUTE_READWRITE &&
+			access != PAGE_EXECUTE_WRITECOPY) return FALSE;
+		if ((uintptr_t)region.BaseAddress > UINTPTR_MAX - region.RegionSize) return FALSE;
+		const BYTE* next = (const BYTE*)((uintptr_t)region.BaseAddress + region.RegionSize);
+		if (next <= cursor) return FALSE;
+		cursor = next < end ? next : end;
+	}
+	return TRUE;
+}
+
+static const IMAGE_NT_HEADERS32* checked_image(const BYTE* base, size_t mapped_size) {
+	if (!image_readable(base, mapped_size, 0, sizeof(IMAGE_DOS_HEADER))) return NULL;
+	const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
+	if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < sizeof(*dos) ||
+		!image_readable(base, mapped_size, (size_t)dos->e_lfanew, sizeof(IMAGE_NT_HEADERS32))) return NULL;
+	const IMAGE_NT_HEADERS32* nt = (const IMAGE_NT_HEADERS32*)(base + dos->e_lfanew);
+	if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386 ||
+		nt->FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER32) ||
+		nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC ||
+		!nt->OptionalHeader.SizeOfImage || nt->OptionalHeader.SizeOfImage > mapped_size ||
+		!hro_span(nt->OptionalHeader.SizeOfImage, (size_t)dos->e_lfanew, sizeof(*nt))) return NULL;
+	return nt;
+}
+
+/* Existing hooks only: replace an exact expected pointer, never blindly write
+ * an address or modify a page after a failed protection change. */
+static BOOL hook_protection_failed_;
+static BOOL replace_expected_pointer(void* volatile* slot, void* original, void* replacement) {
+	if (hook_protection_failed_ || (uintptr_t)slot % sizeof(void*) || !original || !replacement || *slot != original) return FALSE;
+	DWORD old, ignored;
+	if (!VirtualProtect((void*)slot, sizeof(*slot), PAGE_READWRITE, &old)) return FALSE;
+	BOOL changed = InterlockedCompareExchangePointer(slot, replacement, original) == original;
+	if (!VirtualProtect((void*)slot, sizeof(*slot), old, &ignored)) {
+		hook_protection_failed_ = TRUE;
+		log_line("ERROR: could not restore original import page protection; no further hooks will be installed.");
+	}
+	return changed;
+}
+
+static int replace_imports(HMODULE module, size_t mapped_size, void* original, void* replacement) {
+	if (!module || !original || !replacement) return 0;
 	BYTE* base = (BYTE*)module;
-	IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
-	if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
-	IMAGE_NT_HEADERS32* nt = (IMAGE_NT_HEADERS32*)(base + dos->e_lfanew);
-	if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+	const IMAGE_NT_HEADERS32* nt = checked_image(base, mapped_size);
+	if (!nt || nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT) return 0;
+	size_t image_size = nt->OptionalHeader.SizeOfImage;
 	IMAGE_DATA_DIRECTORY directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-	if (!directory.VirtualAddress) return 0;
+	if (!directory.VirtualAddress || !directory.Size ||
+		!hro_span(image_size, directory.VirtualAddress, directory.Size)) return 0;
 	int replaced = 0;
-	IMAGE_IMPORT_DESCRIPTOR* descriptor = (IMAGE_IMPORT_DESCRIPTOR*)(base + directory.VirtualAddress);
-	for (; descriptor->Name; ++descriptor) {
+	for (size_t i = 0; i < directory.Size / sizeof(IMAGE_IMPORT_DESCRIPTOR); ++i) {
+		size_t offset = directory.VirtualAddress + i * sizeof(IMAGE_IMPORT_DESCRIPTOR);
+		if (!image_readable(base, image_size, offset, sizeof(IMAGE_IMPORT_DESCRIPTOR))) break;
+		const IMAGE_IMPORT_DESCRIPTOR* descriptor = (const IMAGE_IMPORT_DESCRIPTOR*)(base + offset);
+		if (!descriptor->Name) break;
+		if (!descriptor->FirstThunk ||
+			!image_readable(base, image_size, descriptor->Name, sizeof("ws2_32.dll"))) continue;
 		const char* name = (const char*)(base + descriptor->Name);
-		if (_stricmp(name, "ws2_32.dll") && _stricmp(name, "wsock32.dll")) continue;
-		IMAGE_THUNK_DATA32* thunk = (IMAGE_THUNK_DATA32*)(base + descriptor->FirstThunk);
-		for (; thunk->u1.Function; ++thunk) {
-			if ((void*)(uintptr_t)thunk->u1.Function != original) continue;
-			DWORD old;
-			VirtualProtect(&thunk->u1.Function, sizeof(DWORD), PAGE_READWRITE, &old);
-			thunk->u1.Function = (DWORD)(uintptr_t)replacement;
-			VirtualProtect(&thunk->u1.Function, sizeof(DWORD), old, &old);
-			replaced++;
+		BOOL winsock = name[sizeof("ws2_32.dll")-1] == 0 && !_strnicmp(name, "ws2_32.dll", sizeof("ws2_32.dll"));
+		if (!winsock && image_readable(base, image_size, descriptor->Name, sizeof("wsock32.dll")))
+			winsock = name[sizeof("wsock32.dll")-1] == 0 && !_strnicmp(name, "wsock32.dll", sizeof("wsock32.dll"));
+		if (!winsock) continue;
+		for (size_t thunk_offset = descriptor->FirstThunk;
+			image_readable(base, image_size, thunk_offset, sizeof(IMAGE_THUNK_DATA32));
+			thunk_offset += sizeof(IMAGE_THUNK_DATA32)) {
+			IMAGE_THUNK_DATA32* thunk = (IMAGE_THUNK_DATA32*)(base + thunk_offset);
+			if (!thunk->u1.Function) break;
+			if ((void*)(uintptr_t)thunk->u1.Function == original &&
+				replace_expected_pointer((void* volatile*)&thunk->u1.Function, original, replacement)) ++replaced;
 		}
 	}
 	return replaced;
 }
+
+static size_t client_image_size_;
 
 static void hook_recv(void) {
 	HMODULE ws = GetModuleHandleA("ws2_32.dll");
@@ -939,15 +1004,26 @@ static void hook_recv(void) {
 	real_closesocket = (CloseSocketFn)GetProcAddress(ws, "closesocket");
 	real_wsarecv = (WSARecvFn)GetProcAddress(ws, "WSARecv");
 	int recv_count = 0, send_count = 0, wsarecv_count = 0;
+	HMODULE client = GetModuleHandleA(NULL);
+	char game_path[MAX_PATH];
+	DWORD game_length = GetModuleFileNameA(client, game_path, sizeof(game_path));
+	char* slash = game_length && game_length < sizeof(game_path) ? strrchr(game_path, '\\') : NULL;
+	size_t game_root_length = slash ? (size_t)(slash - game_path + 1) : 0;
 	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
 	if (snapshot != INVALID_HANDLE_VALUE) {
 		MODULEENTRY32 entry = {0};
 		entry.dwSize = sizeof(entry);
 		if (Module32First(snapshot, &entry)) do {
-			recv_count += replace_imports(entry.hModule, (void*)real_recv, (void*)hooked_recv);
-			send_count += replace_imports(entry.hModule, (void*)real_send, (void*)hooked_send);
-			replace_imports(entry.hModule, (void*)real_closesocket, (void*)hooked_closesocket);
-			wsarecv_count += replace_imports(entry.hModule, (void*)real_wsarecv, (void*)hooked_wsarecv);
+			if (entry.hModule == client) client_image_size_ = entry.modBaseSize;
+			/* The executable and its locally installed companion modules only.
+			 * Do not modify the proxy itself or Windows/third-party system DLLs. */
+			if (entry.hModule == ws || entry.hModule == extension_instance_) continue;
+			if (entry.hModule != client && (!game_root_length ||
+				_strnicmp(entry.szExePath, game_path, game_root_length) != 0)) continue;
+			recv_count += replace_imports(entry.hModule, entry.modBaseSize, (void*)real_recv, (void*)hooked_recv);
+			send_count += replace_imports(entry.hModule, entry.modBaseSize, (void*)real_send, (void*)hooked_send);
+			replace_imports(entry.hModule, entry.modBaseSize, (void*)real_closesocket, (void*)hooked_closesocket);
+			wsarecv_count += replace_imports(entry.hModule, entry.modBaseSize, (void*)real_wsarecv, (void*)hooked_wsarecv);
 		} while (Module32Next(snapshot, &entry));
 		CloseHandle(snapshot);
 	}
@@ -957,23 +1033,17 @@ static void hook_recv(void) {
 }
 
 static void hook_raghikari_recv_pointer(void) {
-	if (client_pointer_hooked_ || !real_recv) return;
+	if (client_pointer_hooked_ || !real_recv || !client_image_size_) return;
 	BYTE* base = (BYTE*)GetModuleHandleA(NULL);
-	if (!base) return;
-	IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
-	if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
-	IMAGE_NT_HEADERS32* nt = (IMAGE_NT_HEADERS32*)(base + dos->e_lfanew);
-	if (nt->Signature != IMAGE_NT_SIGNATURE ||
-		nt->FileHeader.TimeDateStamp != 0x6837c229 ||
-		nt->OptionalHeader.SizeOfImage != 0x01ff5000) return;
+	const IMAGE_NT_HEADERS32* nt = checked_image(base, client_image_size_);
+	if (!nt || nt->FileHeader.TimeDateStamp != 0x6837c229 ||
+		nt->OptionalHeader.SizeOfImage != 0x01ff5000 ||
+		!image_readable(base, nt->OptionalHeader.SizeOfImage, 0x0119e778, sizeof(RecvFn))) return;
 	RecvFn* client_recv = (RecvFn*)(base + 0x0119e778);
-	if (*client_recv != real_recv) return;
-	DWORD old;
-	if (!VirtualProtect(client_recv, sizeof(*client_recv), PAGE_READWRITE, &old)) return;
-	*client_recv = hooked_recv;
-	VirtualProtect(client_recv, sizeof(*client_recv), old, &old);
-	InterlockedExchange(&client_pointer_hooked_, 1);
-	log_line("raghikari game receive pointer hooked.");
+	if (replace_expected_pointer((void* volatile*)client_recv, (void*)real_recv, (void*)hooked_recv)) {
+		InterlockedExchange(&client_pointer_hooked_, 1);
+		log_line("raghikari game receive pointer hooked.");
+	}
 }
 
 static BOOL CALLBACK find_window(HWND window, LPARAM output) {
@@ -1288,7 +1358,16 @@ static DWORD read_u32(const BYTE* p) {
 	return (DWORD)p[0] | ((DWORD)p[1] << 8) | ((DWORD)p[2] << 16) | ((DWORD)p[3] << 24);
 }
 
+static BOOL file_length(HANDLE file, uint64_t* size) {
+	LARGE_INTEGER length;
+	if (GetFileType(file) != FILE_TYPE_DISK || !GetFileSizeEx(file, &length) || length.QuadPart < 0) return FALSE;
+	*size = (uint64_t)length.QuadPart;
+	return TRUE;
+}
+
 static BOOL read_at(HANDLE file, uint64_t offset, void* output, DWORD length) {
+	uint64_t size;
+	if (!file_length(file, &size) || !hro_span(size, offset, length)) return FALSE;
 	LARGE_INTEGER position;
 	DWORD read = 0;
 	position.QuadPart = (LONGLONG)offset;
@@ -1302,12 +1381,11 @@ static BOOL grf_uncompress(BYTE* output, DWORD output_size, const BYTE* input, D
 }
 
 static HBITMAP bitmap_from_memory(const BYTE* data, DWORD size) {
-	if (!data || size < 54 || data[0] != 'B' || data[1] != 'M') return NULL;
+	if (!hro_bmp_valid(data, size)) return NULL;
 	DWORD pixel_offset = read_u32(data + 10);
-	DWORD info_size = read_u32(data + 14);
-	if (info_size < 40 || pixel_offset >= size || 14 + info_size > size) return NULL;
 	const BITMAPINFO* info = (const BITMAPINFO*)(data + 14);
 	HDC screen = GetDC(NULL);
+	if (!screen) return NULL;
 	HBITMAP image = CreateDIBitmap(screen, &info->bmiHeader, CBM_INIT, data + pixel_offset, info, DIB_RGB_COLORS);
 	ReleaseDC(NULL, screen);
 	return image;
@@ -1327,72 +1405,23 @@ static BOOL same_grf_path(const BYTE* entry, int length, const char* wanted) {
 	return TRUE;
 }
 
-static HBITMAP load_bitmap_from_grf(const char* grf_path, const char* wanted) {
-	HANDLE file = CreateFileA(grf_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-		NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (file == INVALID_HANDLE_VALUE) return NULL;
-	BYTE header[46];
-	if (!read_at(file, 0, header, 46) || memcmp(header, "Master of Magic", 15) != 0) { CloseHandle(file); return NULL; }
-	uint64_t table_offset = (uint64_t)read_u32(header + 30) + 46;
-	DWORD file_count = read_u32(header + 38) - read_u32(header + 34) - 7;
-	BYTE table_header[8];
-	if (!read_at(file, table_offset, table_header, 8)) { CloseHandle(file); return NULL; }
-	DWORD packed_size = read_u32(table_header), table_size = read_u32(table_header + 4);
-	if (!packed_size || !table_size || packed_size > 64 * 1024 * 1024 || table_size > 128 * 1024 * 1024) { CloseHandle(file); return NULL; }
-	BYTE* packed = (BYTE*)HeapAlloc(GetProcessHeap(), 0, packed_size);
-	BYTE* table = (BYTE*)HeapAlloc(GetProcessHeap(), 0, table_size);
-	if (!packed || !table || !read_at(file, table_offset + 8, packed, packed_size) ||
-		!grf_uncompress(table, table_size, packed, packed_size)) {
-		if (packed) HeapFree(GetProcessHeap(), 0, packed);
-		if (table) HeapFree(GetProcessHeap(), 0, table);
-		CloseHandle(file); return NULL;
-	}
-	HeapFree(GetProcessHeap(), 0, packed);
-	HBITMAP result = NULL;
-	DWORD p = 0;
-	for (DWORD i = 0; i < file_count && p < table_size; ++i) {
-		DWORD name_start = p;
-		while (p < table_size && table[p]) ++p;
-		if (p >= table_size || p + 18 >= table_size) break;
-		int name_length = (int)(p - name_start);
-		++p;
-		DWORD compressed = read_u32(table + p); p += 4;
-		DWORD aligned = read_u32(table + p); p += 4;
-		DWORD real_size = read_u32(table + p); p += 4;
-		BYTE type = table[p++];
-		uint64_t data_offset = (uint64_t)read_u32(table + p) + 46; p += 4;
-		if (!(type & 1) || !same_grf_path(table + name_start, name_length, wanted)) continue;
-		/* Collection BMPs are ordinary compressed GRF entries. Encrypted entries are not accepted. */
-		if ((type & 6) || !aligned || !real_size || aligned > 16 * 1024 * 1024 || real_size > 32 * 1024 * 1024) break;
-		BYTE* source = (BYTE*)HeapAlloc(GetProcessHeap(), 0, aligned);
-		BYTE* decoded = (BYTE*)HeapAlloc(GetProcessHeap(), 0, real_size);
-		if (source && decoded && read_at(file, data_offset, source, aligned)) {
-			BOOL ok = real_size == compressed ? (memcpy(decoded, source, real_size), TRUE) :
-				grf_uncompress(decoded, real_size, source, compressed);
-			if (ok) result = bitmap_from_memory(decoded, real_size);
-		}
-		if (source) HeapFree(GetProcessHeap(), 0, source);
-		if (decoded) HeapFree(GetProcessHeap(), 0, decoded);
-		break;
-	}
-	HeapFree(GetProcessHeap(), 0, table);
-	CloseHandle(file);
-	return result;
-}
-
 static BOOL load_file_from_grf(const char* grf_path, const char* wanted, BYTE** output, DWORD* output_size) {
 	*output = NULL; *output_size = 0;
 	HANDLE file = CreateFileA(grf_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
 		NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (file == INVALID_HANDLE_VALUE) return FALSE;
+	uint64_t file_size;
 	BYTE header[46];
-	if (!read_at(file, 0, header, 46) || memcmp(header, "Master of Magic", 15) != 0) { CloseHandle(file); return FALSE; }
+	if (!file_length(file, &file_size) || !read_at(file, 0, header, 46) || memcmp(header, "Master of Magic", 15) != 0) { CloseHandle(file); return FALSE; }
 	uint64_t table_offset = (uint64_t)read_u32(header + 30) + 46;
-	DWORD file_count = read_u32(header + 38) - read_u32(header + 34) - 7;
+	DWORD count = read_u32(header + 38), seed = read_u32(header + 34);
+	if (count < seed || count - seed < 7) { CloseHandle(file); return FALSE; }
+	DWORD file_count = count - seed - 7;
 	BYTE table_header[8];
 	if (!read_at(file, table_offset, table_header, 8)) { CloseHandle(file); return FALSE; }
 	DWORD packed_size = read_u32(table_header), table_size = read_u32(table_header + 4);
-	if (!packed_size || !table_size || packed_size > 64 * 1024 * 1024 || table_size > 128 * 1024 * 1024) { CloseHandle(file); return FALSE; }
+	if (!packed_size || !table_size || packed_size > 64 * 1024 * 1024 || table_size > 128 * 1024 * 1024 ||
+		!hro_span(file_size, table_offset + 8, packed_size) || file_count > table_size / 18) { CloseHandle(file); return FALSE; }
 	BYTE* packed = (BYTE*)HeapAlloc(GetProcessHeap(), 0, packed_size);
 	BYTE* table = (BYTE*)HeapAlloc(GetProcessHeap(), 0, table_size);
 	if (!packed || !table || !read_at(file, table_offset + 8, packed, packed_size) ||
@@ -1407,7 +1436,7 @@ static BOOL load_file_from_grf(const char* grf_path, const char* wanted, BYTE** 
 	for (DWORD i = 0; i < file_count && p < table_size; ++i) {
 		DWORD name_start = p;
 		while (p < table_size && table[p]) ++p;
-		if (p >= table_size || p + 18 >= table_size) break;
+		if (p >= table_size || table_size - p - 1 < 17) break;
 		int name_length = (int)(p - name_start); ++p;
 		DWORD compressed = read_u32(table + p); p += 4;
 		DWORD aligned = read_u32(table + p); p += 4;
@@ -1415,7 +1444,7 @@ static BOOL load_file_from_grf(const char* grf_path, const char* wanted, BYTE** 
 		BYTE type = table[p++];
 		uint64_t data_offset = (uint64_t)read_u32(table + p) + 46; p += 4;
 		if (!(type & 1) || !same_grf_path(table + name_start, name_length, wanted)) continue;
-		if ((type & 6) || !aligned || !real_size || aligned > 32 * 1024 * 1024 || real_size > 64 * 1024 * 1024) break;
+		if (!hro_grf_entry_valid(file_size, data_offset, compressed, aligned, real_size, type)) break;
 		BYTE* source = (BYTE*)HeapAlloc(GetProcessHeap(), 0, aligned);
 		BYTE* decoded = (BYTE*)HeapAlloc(GetProcessHeap(), 0, real_size + 1);
 		if (source && decoded && read_at(file, data_offset, source, aligned)) {
@@ -1432,31 +1461,64 @@ static BOOL load_file_from_grf(const char* grf_path, const char* wanted, BYTE** 
 	return result;
 }
 
-static BOOL load_client_file(const char* wanted, BYTE** output, DWORD* output_size) {
-	char root[MAX_PATH], path[MAX_PATH], grf_name[128];
-	GetModuleFileNameA(NULL, root, MAX_PATH);
+static BOOL client_root(char* root) {
+	DWORD length = GetModuleFileNameA(NULL, root, MAX_PATH);
+	if (!length || length >= MAX_PATH) return FALSE;
 	char* slash = strrchr(root, '\\');
-	if (slash) *(slash + 1) = 0;
-	lstrcpynA(path, root, MAX_PATH); lstrcatA(path, wanted);
-	HANDLE loose = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-		NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (loose != INVALID_HANDLE_VALUE) {
-		DWORD size = GetFileSize(loose, NULL), read = 0;
-		BYTE* data = size && size < 64 * 1024 * 1024 ? (BYTE*)HeapAlloc(GetProcessHeap(), 0, size + 1) : NULL;
-		if (data && ReadFile(loose, data, size, &read, NULL) && read == size) {
-			data[size] = 0; CloseHandle(loose); *output = data; *output_size = size; return TRUE;
+	if (!slash) return FALSE;
+	slash[1] = 0;
+	return TRUE;
+}
+
+static BOOL load_client_file_impl(const char* wanted, BYTE** output, DWORD* output_size, BOOL bitmap) {
+	char root[MAX_PATH], path[MAX_PATH], grf_name[MAX_PATH];
+	*output = NULL; *output_size = 0;
+	if (!hro_relative_path(wanted, 1) || !client_root(root)) return FALSE;
+	if (hro_join(path, sizeof(path), root, wanted, "")) {
+		HANDLE loose = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+			NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+		if (loose != INVALID_HANDLE_VALUE) {
+			uint64_t size = 0;
+			BYTE* data = file_length(loose, &size) && size && size <= 64u*1024u*1024u ?
+				(BYTE*)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size + 1) : NULL;
+			if (data && read_at(loose, 0, data, (DWORD)size) && (!bitmap || hro_bmp_valid(data, (size_t)size))) {
+				data[size] = 0; CloseHandle(loose); *output = data; *output_size = (DWORD)size; return TRUE;
+			}
+			if (data) HeapFree(GetProcessHeap(), 0, data);
+			CloseHandle(loose);
 		}
-		if (data) HeapFree(GetProcessHeap(), 0, data);
-		CloseHandle(loose);
 	}
-	lstrcpynA(path, root, MAX_PATH); lstrcatA(path, "DATA.ini");
+	if (!hro_join(path, sizeof(path), root, "DATA.ini", "")) return FALSE;
 	for (int index = 0; index < 32; ++index) {
-		char key[16]; wsprintfA(key, "%d", index);
-		if (!GetPrivateProfileStringA("Data", key, "", grf_name, sizeof(grf_name), path)) break;
-		char archive[MAX_PATH]; lstrcpynA(archive, root, MAX_PATH); lstrcatA(archive, grf_name);
-		if (load_file_from_grf(archive, wanted, output, output_size)) return TRUE;
+		char key[16], archive[MAX_PATH]; wsprintfA(key, "%d", index);
+		DWORD length = GetPrivateProfileStringA("Data", key, "", grf_name, sizeof(grf_name), path);
+		if (!length) break;
+		if (length >= sizeof(grf_name)-1 || !hro_relative_path(grf_name, 1) ||
+			!hro_join(archive, sizeof(archive), root, grf_name, "")) continue;
+		if (load_file_from_grf(archive, wanted, output, output_size)) {
+			if (!bitmap || hro_bmp_valid(*output, *output_size)) return TRUE;
+			HeapFree(GetProcessHeap(), 0, *output); *output = NULL; *output_size = 0;
+		}
 	}
 	return FALSE;
+}
+
+static BOOL load_client_file(const char* wanted, BYTE** output, DWORD* output_size) {
+	return load_client_file_impl(wanted, output, output_size, FALSE);
+}
+
+static HBITMAP load_client_bitmap(const char* wanted) {
+	BYTE* bytes = NULL; DWORD size = 0;
+	if (!load_client_file_impl(wanted, &bytes, &size, TRUE)) return NULL;
+	HBITMAP result = bitmap_from_memory(bytes, size);
+	HeapFree(GetProcessHeap(), 0, bytes);
+	return result;
+}
+
+static HBITMAP load_named_bitmap(const char* prefix, const char* name, const char* suffix) {
+	char wanted[320];
+	if (!hro_relative_path(name, 0) || !hro_join(wanted, sizeof(wanted), prefix, name, suffix)) return NULL;
+	return load_client_bitmap(wanted);
 }
 
 static BOOL find_card_resource(int id, char* output, int output_length) {
@@ -1483,7 +1545,7 @@ static BOOL find_card_resource(int id, char* output, int output_length) {
 		const char* end = data + line_end;
 		while (cursor < end && (*cursor == '[' || *cursor == ' ' || *cursor == '\t')) ++cursor;
 		int found_id = 0;
-		while (cursor < end && *cursor >= '0' && *cursor <= '9') { found_id = found_id * 10 + *cursor - '0'; ++cursor; }
+		while (cursor < end && *cursor >= '0' && *cursor <= '9') { found_id = found_id < 0 || found_id > (INT_MAX - (*cursor - '0')) / 10 ? -1 : found_id * 10 + *cursor - '0'; ++cursor; }
 		if (found_id != id) continue;
 		const char* name_start = NULL; const char* name_end = NULL;
 		while (cursor < end && *cursor != '#' && *cursor != '\"') ++cursor;
@@ -1493,7 +1555,7 @@ static BOOL find_card_resource(int id, char* output, int output_length) {
 			name_start = ++cursor; while (cursor < end && *cursor != '\"') ++cursor; name_end = cursor;
 		}
 		if (name_start && name_end > name_start) {
-			int length = (int)(name_end - name_start); if (length >= output_length) length = output_length - 1;
+			int length = (int)(name_end - name_start); if (length >= output_length) return FALSE;
 			byte_copy(output, name_start, length); output[length] = 0; return TRUE;
 		}
 	}
@@ -1503,43 +1565,11 @@ static BOOL find_card_resource(int id, char* output, int output_length) {
 static HBITMAP load_card_image(int id) {
 	char resource[128];
 	if (!find_card_resource(id, resource, sizeof(resource))) return NULL;
-	char wanted[320], root[MAX_PATH], path[MAX_PATH], grf_name[128];
-	lstrcpyA(wanted, "data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\cardbmp\\");
-	lstrcatA(wanted, resource); lstrcatA(wanted, ".bmp");
-	GetModuleFileNameA(NULL, root, MAX_PATH); char* slash = strrchr(root, '\\'); if (slash) *(slash + 1) = 0;
-	lstrcpynA(path, root, MAX_PATH); lstrcatA(path, wanted);
-	HBITMAP loose = (HBITMAP)LoadImageA(NULL, path, IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE | LR_CREATEDIBSECTION);
-	if (loose) return loose;
-	lstrcpynA(path, root, MAX_PATH); lstrcatA(path, "DATA.ini");
-	for (int index = 0; index < 32; ++index) {
-		char key[16]; wsprintfA(key, "%d", index);
-		if (!GetPrivateProfileStringA("Data", key, "", grf_name, sizeof(grf_name), path)) break;
-		char archive[MAX_PATH]; lstrcpynA(archive, root, MAX_PATH); lstrcatA(archive, grf_name);
-		HBITMAP image = load_bitmap_from_grf(archive, wanted); if (image) return image;
-	}
-	return NULL;
+	return load_named_bitmap("data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\cardbmp\\", resource, ".bmp");
 }
 
 static HBITMAP load_card_album_background(void) {
-	char root[MAX_PATH], path[MAX_PATH], data_ini[MAX_PATH], grf_name[128];
-	char wanted[256];
-	lstrcpyA(wanted, "data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\hro_card_album\\card_album_book.bmp");
-	GetModuleFileNameA(NULL, root, MAX_PATH);
-	char* slash = strrchr(root, '\\'); if (slash) *(slash + 1) = 0;
-	lstrcpynA(path, root, MAX_PATH);
-	lstrcatA(path, wanted);
-	HBITMAP loose = (HBITMAP)LoadImageA(NULL, path, IMAGE_BITMAP, 0, 0,
-		LR_LOADFROMFILE | LR_CREATEDIBSECTION);
-	if (loose) return loose;
-	lstrcpynA(data_ini, root, MAX_PATH); lstrcatA(data_ini, "DATA.ini");
-	for (int index = 0; index < 32; ++index) {
-		char key[16]; wsprintfA(key, "%d", index);
-		if (!GetPrivateProfileStringA("Data", key, "", grf_name, sizeof(grf_name), data_ini)) break;
-		char archive[MAX_PATH]; lstrcpynA(archive, root, MAX_PATH); lstrcatA(archive, grf_name);
-		HBITMAP image = load_bitmap_from_grf(archive, wanted);
-		if (image) return image;
-	}
-	return NULL;
+	return load_client_bitmap("data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\hro_card_album\\card_album_book.bmp");
 }
 
 static BOOL contains_text_i(const char* text, const char* wanted) {
@@ -1592,33 +1622,16 @@ static void reset_card_page(void) {
 }
 
 static HBITMAP load_collection_image(const char* resource_name) {
-	if (!resource_name || !resource_name[0]) return NULL;
+	if (!resource_name || !resource_name[0] || !hro_relative_path(resource_name, 0)) return NULL;
 	WCHAR korean_name[64];
-	char cp949_name[128], wanted[256], root[MAX_PATH], path[MAX_PATH], grf_name[128];
+	char cp949_name[128];
+	BOOL substituted = FALSE;
 	/* Resource names may already be encoded in the client GRF code page. */
 	if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, resource_name, -1, korean_name, 64) ||
-		!WideCharToMultiByte(949, 0, korean_name, -1, cp949_name, 128, NULL, NULL))
-		lstrcpynA(cp949_name, resource_name, sizeof(cp949_name));
-	lstrcpyA(wanted, "data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\collection\\");
-	lstrcatA(wanted, cp949_name);
-	lstrcatA(wanted, ".bmp");
-	GetModuleFileNameA(NULL, root, MAX_PATH);
-	char* slash = strrchr(root, '\\');
-	if (slash) *(slash + 1) = 0;
-	lstrcpynA(path, root, MAX_PATH);
-	lstrcatA(path, wanted);
-	HBITMAP loose = (HBITMAP)LoadImageA(NULL, path, IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE | LR_CREATEDIBSECTION);
-	if (loose) return loose;
-	lstrcpynA(path, root, MAX_PATH);
-	lstrcatA(path, "DATA.ini");
-	for (int index = 0; index < 32; ++index) {
-		char key[16]; wsprintfA(key, "%d", index);
-		if (!GetPrivateProfileStringA("Data", key, "", grf_name, sizeof(grf_name), path)) break;
-		char archive[MAX_PATH]; lstrcpynA(archive, root, MAX_PATH); lstrcatA(archive, grf_name);
-		HBITMAP image = load_bitmap_from_grf(archive, wanted);
-		if (image) return image;
+		!WideCharToMultiByte(949, WC_NO_BEST_FIT_CHARS, korean_name, -1, cp949_name, sizeof(cp949_name), NULL, &substituted) || substituted) {
+		if (!hro_join(cp949_name, sizeof(cp949_name), "", resource_name, "")) return NULL;
 	}
-	return NULL;
+	return load_named_bitmap("data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\collection\\", cp949_name, ".bmp");
 }
 
 static BOOL find_item_resource(int id, char* output, int output_length) {
@@ -1664,7 +1677,7 @@ static BOOL find_item_resource(int id, char* output, int output_length) {
 		char id_quote = 0;
 		if (cursor < item_info_table_size_ && (data[cursor] == '"' || data[cursor] == '\'')) id_quote = data[cursor++];
 		while (cursor < item_info_table_size_ && data[cursor] >= '0' && data[cursor] <= '9') {
-			has_digits = TRUE; found_id = found_id * 10 + data[cursor] - '0'; ++cursor;
+			has_digits = TRUE; found_id = found_id < 0 || found_id > (INT_MAX - (data[cursor] - '0')) / 10 ? -1 : found_id * 10 + data[cursor] - '0'; ++cursor;
 		}
 		if (id_quote && cursor < item_info_table_size_ && data[cursor] == id_quote) ++cursor;
 		while (cursor < item_info_table_size_ && (data[cursor] == ' ' || data[cursor] == '\t')) ++cursor;
@@ -1688,7 +1701,7 @@ static BOOL find_item_resource(int id, char* output, int output_length) {
 			char quote = data[value++]; DWORD end = value;
 			while (end < block_end && data[end] != quote) ++end;
 			if (end <= value || end >= block_end) return FALSE;
-			int length = (int)(end - value); if (length >= output_length) length = output_length - 1;
+			int length = (int)(end - value); if (length >= output_length) return FALSE;
 			byte_copy(output, data + value, length); output[length] = 0; return TRUE;
 		}
 		return FALSE;
@@ -1721,7 +1734,7 @@ static BOOL find_item_description_lua(int id, char* output, int output_length) {
 		char id_quote = 0;
 		if (cursor < english_item_info_table_size_ && (data[cursor] == '"' || data[cursor] == '\'')) id_quote = data[cursor++];
 		while (cursor < english_item_info_table_size_ && data[cursor] >= '0' && data[cursor] <= '9') {
-			has_digits = TRUE; found_id = found_id * 10 + data[cursor] - '0'; ++cursor;
+			has_digits = TRUE; found_id = found_id < 0 || found_id > (INT_MAX - (data[cursor] - '0')) / 10 ? -1 : found_id * 10 + data[cursor] - '0'; ++cursor;
 		}
 		if (id_quote && cursor < english_item_info_table_size_ && data[cursor] == id_quote) ++cursor;
 		while (cursor < english_item_info_table_size_ && (data[cursor] == ' ' || data[cursor] == '\t')) ++cursor;
@@ -1795,7 +1808,7 @@ static BOOL find_legacy_item_description(int id, char* output, int output_length
 		while (p < item_description_table_size_ && (data[p] == '\r' || data[p] == '\n' || data[p] == ' ' || data[p] == '\t')) ++p;
 		int found_id = 0; BOOL digits = FALSE;
 		while (p < item_description_table_size_ && data[p] >= '0' && data[p] <= '9') {
-			digits = TRUE; found_id = found_id * 10 + data[p] - '0'; ++p;
+			digits = TRUE; found_id = found_id < 0 || found_id > (INT_MAX - (data[p] - '0')) / 10 ? -1 : found_id * 10 + data[p] - '0'; ++p;
 		}
 		if (!digits || p >= item_description_table_size_ || data[p] != '#') {
 			while (p < item_description_table_size_ && data[p] != '\n') ++p;
@@ -1843,33 +1856,16 @@ static BOOL find_daily_item_description(uint32_t id, char* output, int output_le
 
 static HBITMAP load_item_image(int item_id, const char* fallback_resource) {
 	char resource_utf8[128] = {0}, resource[256] = {0};
-	if (!find_item_resource(item_id, resource_utf8, sizeof(resource_utf8)))
-		lstrcpynA(resource_utf8, fallback_resource ? fallback_resource : "", sizeof(resource_utf8));
-	if (!resource_utf8[0]) return NULL;
+	if (!find_item_resource(item_id, resource_utf8, sizeof(resource_utf8)) &&
+		!hro_join(resource_utf8, sizeof(resource_utf8), "", fallback_resource ? fallback_resource : "", "")) return NULL;
+	if (!hro_relative_path(resource_utf8, 0)) return NULL;
 	WCHAR wide_resource[128];
-	if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, resource_utf8, -1, wide_resource, 128) &&
-		WideCharToMultiByte(949, 0, wide_resource, -1, resource, sizeof(resource), NULL, NULL) == 0)
-		lstrcpynA(resource, resource_utf8, sizeof(resource));
-	if (!resource[0]) lstrcpynA(resource, resource_utf8, sizeof(resource));
-	char wanted[320], root[MAX_PATH], path[MAX_PATH], grf_name[128];
-	lstrcpyA(wanted, "data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\item\\");
-	lstrcatA(wanted, resource);
-	lstrcatA(wanted, ".bmp");
-	GetModuleFileNameA(NULL, root, MAX_PATH);
-	char* slash = strrchr(root, '\\');
-	if (slash) *(slash + 1) = 0;
-	lstrcpynA(path, root, MAX_PATH); lstrcatA(path, wanted);
-	HBITMAP loose = (HBITMAP)LoadImageA(NULL, path, IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE | LR_CREATEDIBSECTION);
-	if (loose) return loose;
-	lstrcpynA(path, root, MAX_PATH); lstrcatA(path, "DATA.ini");
-	for (int index = 0; index < 32; ++index) {
-		char key[16]; wsprintfA(key, "%d", index);
-		if (!GetPrivateProfileStringA("Data", key, "", grf_name, sizeof(grf_name), path)) break;
-		char archive[MAX_PATH]; lstrcpynA(archive, root, MAX_PATH); lstrcatA(archive, grf_name);
-		HBITMAP image = load_bitmap_from_grf(archive, wanted);
-		if (image) return image;
+	BOOL substituted = FALSE;
+	if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, resource_utf8, -1, wide_resource, 128) ||
+		!WideCharToMultiByte(949, WC_NO_BEST_FIT_CHARS, wide_resource, -1, resource, sizeof(resource), NULL, &substituted) || substituted) {
+		if (!hro_join(resource, sizeof(resource), "", resource_utf8, "")) return NULL;
 	}
-	return NULL;
+	return load_named_bitmap("data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\item\\", resource, ".bmp");
 }
 
 static void draw_item_image(HDC dc, RECT area, HBITMAP* image, int* attempted, int item_id, const char* resource_name) {
@@ -1929,51 +1925,11 @@ static void draw_recipe_collection(HDC dc, RECT area, CookingRecipe* recipe) {
 }
 
 static HBITMAP load_album_background(void) {
-	char wanted[256], root[MAX_PATH], path[MAX_PATH], grf_name[128];
-	lstrcpyA(wanted, "data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\hro_fishing\\album_book.bmp");
-	GetModuleFileNameA(NULL, root, MAX_PATH);
-	char* slash = strrchr(root, '\\');
-	if (slash) *(slash + 1) = 0;
-	lstrcpynA(path, root, MAX_PATH);
-	lstrcatA(path, wanted);
-	HBITMAP loose = (HBITMAP)LoadImageA(NULL, path, IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE | LR_CREATEDIBSECTION);
-	if (loose) return loose;
-	lstrcpynA(path, root, MAX_PATH);
-	lstrcatA(path, "DATA.ini");
-	for (int index = 0; index < 32; ++index) {
-		char key[16]; wsprintfA(key, "%d", index);
-		if (!GetPrivateProfileStringA("Data", key, "", grf_name, sizeof(grf_name), path)) break;
-		char archive[MAX_PATH]; lstrcpynA(archive, root, MAX_PATH); lstrcatA(archive, grf_name);
-		HBITMAP image = load_bitmap_from_grf(archive, wanted);
-		if (image) return image;
-	}
-	return NULL;
+	return load_client_bitmap("data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\hro_fishing\\album_book.bmp");
 }
 
 static HBITMAP load_fishing_background(const char* filename) {
-	char wanted[256], root[MAX_PATH], path[MAX_PATH], grf_name[128];
-	lstrcpyA(wanted, "data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\hro_fishing\\");
-	lstrcatA(wanted, filename);
-	GetModuleFileNameA(NULL, root, MAX_PATH);
-	char* slash = strrchr(root, '\\');
-	if (slash) *(slash + 1) = 0;
-	lstrcpynA(path, root, MAX_PATH);
-	lstrcatA(path, wanted);
-	HBITMAP loose = (HBITMAP)LoadImageA(NULL, path, IMAGE_BITMAP, 0, 0,
-		LR_LOADFROMFILE | LR_CREATEDIBSECTION);
-	if (loose) return loose;
-	lstrcpynA(path, root, MAX_PATH);
-	lstrcatA(path, "DATA.ini");
-	for (int index = 0; index < 32; ++index) {
-		char key[16]; wsprintfA(key, "%d", index);
-		if (!GetPrivateProfileStringA("Data", key, "", grf_name, sizeof(grf_name), path)) break;
-		char archive[MAX_PATH];
-		lstrcpynA(archive, root, MAX_PATH);
-		lstrcatA(archive, grf_name);
-		HBITMAP image = load_bitmap_from_grf(archive, wanted);
-		if (image) return image;
-	}
-	return NULL;
+	return load_named_bitmap("data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\hro_fishing\\", filename, "");
 }
 
 static HBITMAP create_locked_collection_image(HBITMAP source) {
@@ -3192,7 +3148,7 @@ static DWORD WINAPI hud_thread(void* unused) {
 	log_line("HikariRO game window found.");
 	WNDCLASSA wc = {0};
 	wc.lpfnWndProc = hud_proc;
-	wc.hInstance = GetModuleHandleA("ddraw.dll");
+	wc.hInstance = extension_instance_;
 	wc.lpszClassName = "HROFishingHUD";
 	RegisterClassA(&wc);
 	hud_ = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
@@ -3352,32 +3308,45 @@ static DWORD WINAPI hud_thread(void* unused) {
 	}
 }
 
-static void load_ddraw(void) {
-	char path[MAX_PATH];
-	GetSystemDirectoryA(path, MAX_PATH);
-	lstrcatA(path, "\\ddraw.dll");
-	real_ddraw = LoadLibraryA(path);
-	real_create = (CreateFn)GetProcAddress(real_ddraw, "DirectDrawCreateEx");
-	real_enum = (EnumFn)GetProcAddress(real_ddraw, "DirectDrawEnumerateExA");
+static BOOL CALLBACK initialize_ddraw(PINIT_ONCE once, PVOID parameter, PVOID* context) {
+	(void)once; (void)parameter; (void)context;
+	char system[MAX_PATH], path[MAX_PATH];
+	UINT length = GetSystemDirectoryA(system, MAX_PATH);
+	if (!length || length >= MAX_PATH ||
+		!hro_join(path, sizeof(path), system, "\\ddraw.dll", "")) return FALSE;
+	HMODULE module = LoadLibraryExA(path, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+	if (!module || module == extension_instance_) { if (module) FreeLibrary(module); return FALSE; }
+	CreateFn create = (CreateFn)GetProcAddress(module, "DirectDrawCreateEx");
+	EnumFn enumerate = (EnumFn)GetProcAddress(module, "DirectDrawEnumerateExA");
+	if (!create || !enumerate) { FreeLibrary(module); return FALSE; }
+	real_ddraw = module;
+	real_create = create;
+	real_enum = enumerate;
+	HANDLE worker = CreateThread(NULL, 0, hud_thread, NULL, 0, NULL);
+	if (!worker) {
+		real_ddraw = NULL; real_create = NULL; real_enum = NULL;
+		FreeLibrary(module); return FALSE;
+	}
+	CloseHandle(worker);
+	log_line("HRO Client Extensions V27.2.4 initialized.");
+	return TRUE;
 }
 
 __declspec(dllexport) HRESULT WINAPI DirectDrawCreateEx(GUID* guid, void** output, REFIID iid, void* outer) {
-	if (!real_create) load_ddraw();
-	return real_create ? real_create(guid, output, iid, outer) : E_FAIL;
+	if (!InitOnceExecuteOnce(&ddraw_init_, initialize_ddraw, NULL, NULL)) return E_FAIL;
+	return real_create(guid, output, iid, outer);
 }
 
 __declspec(dllexport) HRESULT WINAPI DirectDrawEnumerateExA(void* callback, void* context, DWORD flags) {
-	if (!real_enum) load_ddraw();
-	return real_enum ? real_enum(callback, context, flags) : E_FAIL;
+	if (!InitOnceExecuteOnce(&ddraw_init_, initialize_ddraw, NULL, NULL)) return E_FAIL;
+	return real_enum(callback, context, flags);
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
 	(void)reserved;
 	if (reason == DLL_PROCESS_ATTACH) {
+		extension_instance_ = instance;
 		DisableThreadLibraryCalls(instance);
-		log_line("HRO Fishing UI + Card Album + Cooking Recipe Book DLL V27.2 loaded.");
-		load_ddraw();
-		CreateThread(NULL, 0, hud_thread, NULL, 0, NULL);
 	}
 	return TRUE;
 }
