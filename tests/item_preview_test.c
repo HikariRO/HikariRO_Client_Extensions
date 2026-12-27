@@ -1,0 +1,49 @@
+#include <assert.h>
+#include <stdio.h>
+#include "../HRO_Fishing_UI/hro_item_preview.h"
+
+int main(void) {
+    char out[8192];
+    const char table[]=
+        "-- [5] = { identifiedDescriptionName={\"fake\"} }\n"
+        "tbl = { [4]={unidentifiedDescriptionName={\"wrong\"},"
+        "identifiedDescriptionName={\"wrong\"}},\n"
+        "  [\"5\"] = { identifiedResourceName=\"asset\", "
+        "unidentifiedDescriptionName={\"hidden\"}, identifiedDescriptionName={"
+        "\"First ^123456blue^000000 text\", \"\", \"a \\\"quoted\\\" {word}\","
+        "\"line\\nnext\", \"<NAVI>[NPC]<INFO>test_map,21,34,0,100,0,0</INFO></NAVI>\","
+        "\"________\", \"^0000FFWeight:^000000 1\"}}, "
+        "[6]={identifiedDescriptionName={\"other\"}} }";
+    assert(hro_preview_lua_description(table,strlen(table),5,out,sizeof(out)));
+    assert(strcmp(out,"First ^123456blue^000000 text\n\na \"quoted\" {word}\nline\nnext\n"
+        "<NAVI>[NPC]<INFO>test_map,21,34,0,100,0,0</INFO></NAVI>\n________\n^0000FFWeight:^000000 1")==0);
+    assert(!hro_preview_lua_description(table,strlen(table),7,out,sizeof(out)));
+    const char missing[]="[5]={foo={\"abc\"}},[6]={identifiedDescriptionName={\"not ours\"}}";
+    assert(!hro_preview_lua_description(missing,strlen(missing),5,out,sizeof(out)));
+    const char expression[]="[5]={identifiedDescriptionName={someFunction()}}";
+    assert(!hro_preview_lua_description(expression,strlen(expression),5,out,sizeof(out)));
+    char tiny[6];
+    assert(hro_preview_lua_description(table,strlen(table),5,tiny,sizeof(tiny)));
+    assert(strcmp(tiny,"First")==0);
+
+    static HroPreviewText view;
+    hro_preview_parse(L"^FF0000Red^000000 black\n\n"
+      L"<NAVI>[NPC]<INFO>test_map,21,34,0,100,0,0</INFO></NAVI>\n"
+      L"______\n^0000FFWeight:^000000 1", &view);
+    assert(wcscmp(view.text,L"Red black\n\n[NPC]\n______\nWeight: 1")==0);
+    assert(view.color[0]==0xff0000u && view.color[3]==0);
+    assert(view.nav_count==1 && wcscmp(view.nav[0].map,L"test_map")==0);
+    assert(view.nav[0].x==21 && view.nav[0].y==34);
+    const wchar_t* label=wcsstr(view.text,L"[NPC]");
+    assert(view.link[label-view.text]==1);
+    assert(view.link[label-view.text+5]==0);
+    assert(hro_preview_separator(L"_____",5));
+    assert(!hro_preview_separator(L"Weight: 1",9));
+    hro_preview_parse(L"<NAVI>Bad<INFO>not a map,-1,2</INFO></NAVI>\n"
+       L"<NAVI>Missing<INFO>broken\n^12", &view);
+    assert(view.nav_count==0 && wcscmp(view.text,L"Bad\nMissing\n^12")==0);
+    hro_preview_parse(L"Literal ^12345 or ^ZZZZZZ. <URL>Label<INFO>target</INFO></URL>",&view);
+    assert(wcscmp(view.text,L"Literal ^12345 or ^ZZZZZZ. Label")==0);
+    puts("Item preview tests passed.");
+    return 0;
+}

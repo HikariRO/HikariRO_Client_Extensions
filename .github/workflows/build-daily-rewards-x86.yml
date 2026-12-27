@@ -32,6 +32,12 @@ jobs:
           cl /nologo /std:c11 /W3 tests\daily_protocol_test.c /Fe:daily_protocol_test.exe
           if errorlevel 1 exit /b 1
           daily_protocol_test.exe
+      - name: Test item preview markup
+        shell: cmd
+        run: |
+          cl /nologo /std:c11 /W3 tests\item_preview_test.c /Fe:item_preview_test.exe
+          if errorlevel 1 exit /b 1
+          item_preview_test.exe
       - name: Build x86 DLL with HikariRO version resource
         shell: cmd
         run: |

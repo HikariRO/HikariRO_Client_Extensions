@@ -7,6 +7,7 @@
 #include <string.h>
 #include <math.h>
 #include "miniz.h"
+#include "hro_item_preview.h"
 
 typedef HRESULT (WINAPI *CreateFn)(GUID*, void**, REFIID, void*);
 typedef HRESULT (WINAPI *EnumFn)(void*, void*, DWORD);
@@ -1594,8 +1595,10 @@ static HBITMAP load_collection_image(const char* resource_name) {
 	if (!resource_name || !resource_name[0]) return NULL;
 	WCHAR korean_name[64];
 	char cp949_name[128], wanted[256], root[MAX_PATH], path[MAX_PATH], grf_name[128];
-	if (!MultiByteToWideChar(CP_UTF8, 0, resource_name, -1, korean_name, 64)) return NULL;
-	if (!WideCharToMultiByte(949, 0, korean_name, -1, cp949_name, 128, NULL, NULL)) return NULL;
+	/* Resource names may already be encoded in the client GRF code page. */
+	if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, resource_name, -1, korean_name, 64) ||
+		!WideCharToMultiByte(949, 0, korean_name, -1, cp949_name, 128, NULL, NULL))
+		lstrcpynA(cp949_name, resource_name, sizeof(cp949_name));
 	lstrcpyA(wanted, "data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\collection\\");
 	lstrcatA(wanted, cp949_name);
 	lstrcatA(wanted, ".bmp");
@@ -1693,7 +1696,7 @@ static BOOL find_item_resource(int id, char* output, int output_length) {
 	return FALSE;
 }
 
-static BOOL find_item_description_lua(int id, char* output, int output_length) {
+static void load_english_item_info(void) {
 	if (!english_item_info_table_attempted_) {
 		english_item_info_table_attempted_ = 1;
 		/* Recipe descriptions must come from the client's English System folder.
@@ -1704,6 +1707,10 @@ static BOOL find_item_description_lua(int id, char* output, int output_length) {
 		else
 			log_line("English SystemEN itemInfo was not found for recipe descriptions.");
 	}
+}
+
+static BOOL find_item_description_lua(int id, char* output, int output_length) {
+	load_english_item_info();
 	if (!english_item_info_table_ || output_length < 2) return FALSE;
 	const char* data = (const char*)english_item_info_table_;
 	DWORD position = 0;
@@ -1771,7 +1778,7 @@ static BOOL find_item_description_lua(int id, char* output, int output_length) {
 	return FALSE;
 }
 
-static BOOL find_legacy_item_description(int id, char* output, int output_length) {
+static BOOL find_legacy_item_description(int id, char* output, int output_length, BOOL preserve_markup) {
 	if (!item_description_table_attempted_) {
 		item_description_table_attempted_ = 1;
 		static const char* candidates[] = {
@@ -1799,7 +1806,7 @@ static BOOL find_legacy_item_description(int id, char* output, int output_length
 		if (found_id == id && end > start) {
 			int written = 0;
 			for (DWORD source = start; source < end && written + 1 < output_length; ++source) {
-				if (data[source] == '^' && source + 6 < end) {
+				if (!preserve_markup && data[source] == '^' && source + 6 < end) {
 					BOOL color = TRUE;
 					for (int digit = 1; digit <= 6; ++digit) {
 						char value = data[source + digit];
@@ -1819,7 +1826,16 @@ static BOOL find_legacy_item_description(int id, char* output, int output_length
 
 static BOOL find_item_description(int id, char* output, int output_length) {
 	return find_item_description_lua(id, output, output_length) ||
-		find_legacy_item_description(id, output, output_length);
+		find_legacy_item_description(id, output, output_length, FALSE);
+}
+
+/* Attendance uses the installed English description with its formatting intact.
+ * The recipe book retains its existing plain-text behavior. */
+static BOOL find_daily_item_description(uint32_t id, char* output, int output_length) {
+	load_english_item_info();
+	if (hro_preview_lua_description((const char*)english_item_info_table_,
+		english_item_info_table_size_, id, output, (size_t)output_length)) return TRUE;
+	return find_legacy_item_description((int)id, output, output_length, TRUE);
 }
 
 static HBITMAP load_item_image(int item_id, const char* fallback_resource) {

@@ -109,6 +109,31 @@ Fields are pipe-delimited:
 The DLL never decides which reward is granted; no date, day, item, amount,
 or account ID is sent with the native claim.
 
+### Item preview (right-click)
+
+The 20250604 client does not expose a documented item-preview or navigation
+API in the extension's existing DirectDraw/network integration. Calling
+undocumented EXE addresses or injecting a fabricated inventory item would
+risk crashes and incorrect instance data, so this build retains the separate
+HikariRO preview instead of guessing at the native viewer's ABI.
+
+The preview reads the existing English itemInfo source in read-only mode,
+preserving recognized color codes, blank lines, line separators and visible
+NAVI labels. It does not execute Lua. Right-click uses the item's collection
+BMP if installed, falling back to its inventory icon at native size. The
+preview retains its independent drag/scroll/foreground behavior and keeps
+server-configured binding and rental duration visible above the description.
+The base item's weight and other details are rendered when present in the
+local description. It does not invent the native viewer's additional
+instance-specific move restrictions.
+
+Valid NAVI labels are colored/underlined. Clicking a label copies the
+validated map and coordinates as plain text and shows the destination.
+It does **not** open the game's native Navigation window or send a command.
+Malformed navigation targets are rendered without an active link. Unknown
+markup, compiled-only itemInfo and native-only details are not guaranteed
+to render identically; no client files must be added or edited.
+
 ### QA checklist
 
 - Login/relog: no window opens; optional chat reminder only.
@@ -124,6 +149,11 @@ or account ID is sent with the native claim.
   Test a legacy server without metadata and confirm that no binding/duration
   is inferred. Drag both windows and verify the information window remains
   above the calendar.
+- Right-click an unclaimed Small Mana Potion: check collection artwork, colored
+  Weight line, paragraph spacing, separators, and NPC labels without raw INFO
+  tags. Click a valid NPC label and verify the clipboard contains its map and
+  coordinates; the preview must not start navigation or send chat. Test long
+  descriptions, no collection BMP, no local description, and rental rewards.
 - Full inventory/weight: no reward or progress consumed; retry when free.
 - Reload YAML while open: claim rejected, reopen for fresh catalogue.
 - Test 28, 29, 30 and 31 configured consecutive days; short months disable
@@ -144,4 +174,6 @@ Portable protocol tests (Linux/GCC):
 ```sh
 gcc -std=c11 -O2 -Wall -Wextra -Werror tests/daily_protocol_test.c -o daily_protocol_test
 ./daily_protocol_test
+gcc -std=c11 -O2 -Wall -Wextra -Werror tests/item_preview_test.c -o item_preview_test
+./item_preview_test
 ```
