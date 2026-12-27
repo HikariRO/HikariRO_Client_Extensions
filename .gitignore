@@ -1,6 +1,7 @@
 # Build outputs
 *.dll
 *.obj
+*.res
 *.exp
 *.lib
 *.pdb

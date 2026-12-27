@@ -23,7 +23,9 @@ call "%VSROOT%\VC\Auxiliary\Build\vcvarsall.bat" x86
 if errorlevel 1 exit /b 1
 
 :build
-cl /nologo /O2 /LD /MT /W3 ddraw.c miniz.c miniz_tdef.c miniz_tinfl.c miniz_zip.c /link /DEF:ddraw.def /OUT:"..\ddraw.dll" user32.lib gdi32.lib msimg32.lib ws2_32.lib
+rc /nologo /fo ddraw_version.res ddraw_version.rc
+if errorlevel 1 exit /b 1
+cl /nologo /O2 /LD /MT /W3 ddraw.c miniz.c miniz_tdef.c miniz_tinfl.c miniz_zip.c ddraw_version.res /link /DEF:ddraw.def /OUT:"..\ddraw.dll" user32.lib gdi32.lib msimg32.lib ws2_32.lib
 if errorlevel 1 (
     echo.
     echo DLL build failed.

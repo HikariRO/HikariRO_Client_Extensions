@@ -55,6 +55,39 @@ selection, resize or normal Windows repaint requests.
   A fragment split before the distinctive marker can be recognized is kept
   byte-for-byte to avoid damaging unrelated game traffic.
 
+### Verified test builds
+
+The branch's GitHub Actions workflow compiles the x86 DLL with the
+`ddraw_version.rc` resource (HikariRO, product name and version; build channel
+is prerelease). Building locally includes the same resource. Increment the
+resource version when releasing a new extension version; the SHA-256 and Git
+commit identify each individual build.
+
+The workflow runs the protocol tests and scans the actual built DLL with an
+updated Microsoft Defender. It records the hash, build metadata and provenance
+attestation. An independent Linux job verifies the same hash and attestation,
+updates ClamAV's official signatures, and scans that exact file. A detection,
+scan error, invalid hash or failed attestation prevents the official artifact
+from being published. The intermediate `candidate-NOT-FOR-USE` artifact is not
+a distribution; it is deleted after the checks (or expires after one day if
+cleanup is interrupted).
+
+Only use the final `HikariRO-Attendance-ddraw-x86` artifact after reviewing its
+successful workflow. It includes `ddraw.dll`, `SHA256SUMS.txt`,
+`BUILD-INFO.txt`, and the two scan reports. For example, on Windows use
+`Get-FileHash .\ddraw.dll -Algorithm SHA256` to compare with the manifest.
+With an authenticated GitHub CLI, verify its provenance using:
+
+```sh
+gh attestation verify ddraw.dll --repo HikariRO/HikariRO_Client_Extensions --signer-workflow HikariRO/HikariRO_Client_Extensions/.github/workflows/build-daily-rewards-x86.yml
+```
+
+The version resource and provenance attestation are **not** Authenticode code
+signing; neither they nor clean antivirus results guarantee that Chrome will
+remove a download warning or that a file is free of all threats. See
+[Chrome download warning review](chrome_download_review.md) for the incident
+report and publisher-side next steps. Keep Safe Browsing enabled.
+
 ### Wire format
 
 Each private message has the exact prefix `HRODAILY|` and terminator `;`.

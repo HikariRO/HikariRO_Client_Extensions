@@ -1,29 +1,220 @@
-name: Build Attendance Check x86 extension
+name: Build and verify Attendance Check x86 extension
 on:
   push:
     branches:
       - hro_daily_rewards_ui
   workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
+      candidate_id: ${{ steps.candidate.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
           arch: x86
       - name: Test attendance protocol
         shell: cmd
         run: |
           cl /nologo /std:c11 /W3 tests\daily_protocol_test.c /Fe:daily_protocol_test.exe
+          if errorlevel 1 exit /b 1
           daily_protocol_test.exe
-      - name: Build ddraw.dll
+      - name: Build x86 DLL with HikariRO version resource
         shell: cmd
         run: |
           cd HRO_Fishing_UI
-          cl /nologo /O2 /LD /MT /W3 ddraw.c miniz.c miniz_tdef.c miniz_tinfl.c miniz_zip.c /link /DEF:ddraw.def /OUT:..\ddraw.dll user32.lib gdi32.lib msimg32.lib ws2_32.lib
-      - uses: actions/upload-artifact@v4
+          rc /nologo /fo ddraw_version.res ddraw_version.rc
+          if errorlevel 1 exit /b 1
+          cl /nologo /O2 /LD /MT /W3 ddraw.c miniz.c miniz_tdef.c miniz_tinfl.c miniz_zip.c ddraw_version.res /link /DEF:ddraw.def /OUT:..\ddraw.dll user32.lib gdi32.lib msimg32.lib ws2_32.lib
+      - name: Confirm product and file version metadata
+        shell: pwsh
+        run: |
+          $path = (Resolve-Path -LiteralPath 'ddraw.dll').Path
+          $version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+          $version | Select-Object CompanyName,ProductName,FileDescription,FileVersion,ProductVersion,OriginalFilename,IsPreRelease | Format-List
+          if ($version.CompanyName -ne 'HikariRO' -or
+              $version.ProductName -ne 'HikariRO Client Extensions' -or
+              $version.OriginalFilename -ne 'ddraw.dll' -or
+              [string]::IsNullOrWhiteSpace($version.FileVersion)) {
+            throw 'Unexpected or missing version resource'
+          }
+      - name: Microsoft Defender scan of the built DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $status = Get-MpComputerStatus
+          if (-not $status.AMServiceEnabled -or -not $status.AntivirusEnabled) {
+            throw 'Defender is unavailable; refusing to publish an unscanned build.'
+          }
+          $scanner = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+          if (-not (Test-Path -LiteralPath $scanner)) { throw 'Defender scanner missing' }
+          & $scanner -SignatureUpdate
+          if ($LASTEXITCODE -ne 0) { throw 'Defender signature update failed' }
+          $status = Get-MpComputerStatus
+          $status | Select-Object AMEngineVersion,AntivirusSignatureVersion,AntivirusSignatureLastUpdated | Format-List
+          $path = (Resolve-Path -LiteralPath 'ddraw.dll').Path
+          $before = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+          # Custom on-demand scan: includes excluded paths and reports without
+          # mutating the sample. No protection settings are changed.
+          $scan = & $scanner -Scan -ScanType 3 -File $path -DisableRemediation 2>&1
+          $result = $LASTEXITCODE
+          $scan | ForEach-Object { Write-Host $_ }
+          if ($result -ne 0) {
+            throw "Defender detected a threat or could not finish (exit $result)."
+          }
+          if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $before) {
+            throw 'DLL changed during Defender scan.'
+          }
+          @(
+            "Microsoft Defender: scan exit $result"
+            "Engine: $($status.AMEngineVersion)"
+            "Signature version: $($status.AntivirusSignatureVersion)"
+            "Signature updated: $($status.AntivirusSignatureLastUpdated)"
+            "SHA-256: $($before.ToLowerInvariant())"
+            ($scan | ForEach-Object { "$_" })
+          ) | Set-Content -LiteralPath 'DEFENDER-REPORT.txt' -Encoding utf8
+      - name: Write SHA-256 and build information
+        id: hash
+        shell: pwsh
+        run: |
+          $path = (Resolve-Path -LiteralPath 'ddraw.dll').Path
+          $sha = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+          $version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+          $signature = (Get-AuthenticodeSignature -FilePath $path).Status
+          [IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS.txt'), "$sha  ddraw.dll" + [char]10, [Text.Encoding]::ASCII)
+          @(
+            "Product: $($version.ProductName)"
+            "Publisher metadata: $($version.CompanyName)"
+            "File version: $($version.FileVersion)"
+            "Architecture: x86"
+            "Channel: Attendance test"
+            "Repository: $env:GITHUB_REPOSITORY"
+            "Commit: $env:GITHUB_SHA"
+            "Workflow run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+            "Authenticode status: $signature"
+            "SHA-256: $sha"
+            "Provenance: GitHub artifact attestation, separate from Authenticode"
+          ) | Set-Content -LiteralPath 'BUILD-INFO.txt' -Encoding utf8
+          "sha256=$sha" >> $env:GITHUB_OUTPUT
+          Write-Host "DLL SHA-256: $sha"
+      - name: Attest the exact DLL build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ddraw.dll
+      - name: Transfer candidate to independent scanner (not for installation)
+        id: candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: HikariRO-Attendance-candidate-NOT-FOR-USE-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ddraw.dll
+            SHA256SUMS.txt
+            BUILD-INFO.txt
+            DEFENDER-REPORT.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  verify_and_publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    steps:
+      - name: Obtain the very same build
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: HikariRO-Attendance-candidate-NOT-FOR-USE-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candidate
+      - name: Verify the build hash and GitHub attestation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          cd candidate
+          test "$(sha256sum ddraw.dll | cut -d ' ' -f 1)" = "$EXPECTED_SHA256"
+          sha256sum --check SHA256SUMS.txt
+          gh attestation verify ddraw.dll --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build-daily-rewards-x86.yml"
+      - name: Install ClamAV and update official signatures
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clamav clamav-freshclam
+          sudo systemctl stop clamav-freshclam.service || true
+          sudo freshclam --stdout
+          clamscan --version
+      - name: ClamAV scan of the exact same DLL
+        shell: bash
+        env:
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          cd candidate
+          test "$(sha256sum ddraw.dll | cut -d ' ' -f 1)" = "$EXPECTED_SHA256"
+          clamscan --version | tee CLAMAV-REPORT.txt
+          clamscan --official-db-only=yes ddraw.dll | tee -a CLAMAV-REPORT.txt
+          sha256sum --check SHA256SUMS.txt
+          test "$(sha256sum ddraw.dll | cut -d ' ' -f 1)" = "$EXPECTED_SHA256"
+      - name: Record verified build status
+        shell: bash
+        run: |
+          {
+            echo "## Attendance x86 security checks"
+            echo "- Protocol tests: passed"
+            echo "- SHA-256 checks: passed"
+            echo "- Microsoft Defender: no detection reported"
+            echo "- ClamAV: no detection reported"
+            echo "- GitHub provenance attestation: verified"
+            echo "- Authenticode: separate; see BUILD-INFO.txt"
+            echo ""
+            echo "A clean scan and valid provenance do not guarantee the absence of all threats."
+            echo 'SHA-256:'
+            cat candidate/SHA256SUMS.txt
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Publish only after all checks pass
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: HikariRO-Attendance-ddraw-x86
-          path: ddraw.dll
+          path: |
+            candidate/ddraw.dll
+            candidate/SHA256SUMS.txt
+            candidate/BUILD-INFO.txt
+            candidate/DEFENDER-REPORT.txt
+            candidate/CLAMAV-REPORT.txt
           if-no-files-found: error
+
+  cleanup_candidate:
+    needs: [build, verify_and_publish]
+    if: ${{ always() && needs.build.outputs.candidate_id != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Delete only this run's intermediate candidate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_ID: ${{ needs.build.outputs.candidate_id }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_ID" =~ ^[0-9]+$ ]]
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$CANDIDATE_ID"
