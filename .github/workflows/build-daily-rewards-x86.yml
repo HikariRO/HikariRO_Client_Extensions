@@ -11,7 +11,8 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
+    # Test the legacy x86 extension on the alternative hosted Windows image.
+    runs-on: ${{ github.ref_name == 'hro_item_move_sync' && 'windows-2022' || 'windows-latest' }}
     timeout-minutes: 15
     permissions:
       contents: read
