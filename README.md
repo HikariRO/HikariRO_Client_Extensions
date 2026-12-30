@@ -33,3 +33,10 @@ The original Attendance Check button opens the extension calendar through privat
 ## Development rule
 
 `main` represents the last accepted client-extension baseline. Experimental fixes should be developed on separate branches and merged only after in-game testing.
+
+## Item Move Sync (experimental)
+
+The paired `hro_item_move_sync` branches synchronize the effective static
+item_db trade restrictions to the game's native restriction table. See
+[Item Move Sync documentation](docs/item_move_sync.md) for deployment,
+cache and native reload limits.

@@ -769,8 +769,10 @@ static int strip_card_chat_packets(char* data, int length) {
 }
 
 #include "hro_daily_network.h"
+#include "hro_item_move_network.h"
 
 static int WSAAPI hooked_closesocket(SOCKET socket) {
+	hro_im_disconnected(socket);
 	daily_disconnected(socket);
 	return real_closesocket(socket);
 }
@@ -781,8 +783,10 @@ static int WSAAPI hooked_recv(SOCKET s, char* buffer, int length, int flags) {
 		int result = real_recv(s, buffer, length, flags);
 		if (result <= 0) {
 			int error = result == SOCKET_ERROR ? WSAGetLastError() : 0;
-			if (result == 0 || (error != WSAEWOULDBLOCK && error != WSAEINTR))
+			if (result == 0 || (error != WSAEWOULDBLOCK && error != WSAEINTR)) {
+				hro_im_disconnected(s);
 				daily_disconnected(s);
+			}
 			if (result == SOCKET_ERROR) WSASetLastError(error);
 			return result;
 		}
@@ -842,6 +846,7 @@ static int WSAAPI hooked_send(SOCKET socket, const char* buffer, int length, int
 	int sent = real_send(socket, buffer, length, flags);
 	int error = sent == SOCKET_ERROR ? WSAGetLastError() : 0;
 	ReleaseSRWLockExclusive(&daily_send_lock_);
+	if (sent == length && flags == 0) hro_im_observe_send(socket,buffer,length);
 	if (sent == SOCKET_ERROR) WSASetLastError(error);
 	return sent;
 }
@@ -868,12 +873,16 @@ static int WSAAPI hooked_wsarecv(SOCKET socket, LPWSABUF buffers, DWORD count,
 	for (;;) {
 		int result = real_wsarecv(socket, buffers, count, received, flags, overlapped, completion);
 		if (result != 0 || !received || *received == 0 || overlapped) {
-			if (!overlapped && result == 0 && received && *received == 0)
+			if (!overlapped && result == 0 && received && *received == 0) {
+				hro_im_disconnected(socket);
 				daily_disconnected(socket);
+			}
 			else if (result == SOCKET_ERROR) {
 				int error = WSAGetLastError();
-				if (!overlapped && error != WSAEWOULDBLOCK && error != WSAEINTR)
+				if (!overlapped && error != WSAEWOULDBLOCK && error != WSAEINTR) {
+					hro_im_disconnected(socket);
 					daily_disconnected(socket);
+				}
 				WSASetLastError(error);
 			}
 			return result;
@@ -1018,7 +1027,13 @@ static BOOL hook_recv(void) {
 		entry.dwSize = sizeof(entry);
 		if (!Module32First(snapshot, &entry)) { CloseHandle(snapshot); return FALSE; }
 		do {
-			if (entry.hModule == client) client_image_size_ = entry.modBaseSize;
+			if (entry.hModule == client) {
+				client_image_size_ = entry.modBaseSize;
+				const IMAGE_NT_HEADERS32* nt = checked_image((BYTE*)client,client_image_size_);
+				if (nt && nt->FileHeader.TimeDateStamp == 0x6837c229 &&
+					nt->OptionalHeader.SizeOfImage == 0x01ff5000)
+					InterlockedExchange(&hro_im_supported_,1);
+			}
 			/* The executable and its locally installed companion modules only.
 			 * Do not modify the proxy itself or Windows/third-party system DLLs. */
 			if (entry.hModule == ws || entry.hModule == extension_instance_) continue;

@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - hro_daily_rewards_ui
+      - hro_item_move_sync
   workflow_dispatch:
 
 permissions:
@@ -32,6 +33,19 @@ jobs:
           cl /nologo /std:c11 /W3 tests\daily_protocol_test.c /Fe:daily_protocol_test.exe
           if errorlevel 1 exit /b 1
           daily_protocol_test.exe
+      - name: Test Item Move sync wire and persistent native cache
+        shell: cmd
+        run: |
+          cl /nologo /std:c11 /W3 tests\item_move_sync_test.c /Fe:item_move_sync_test.exe
+          if errorlevel 1 exit /b 1
+          item_move_sync_test.exe
+      - name: Test Item Move sync on Windows loopback
+        shell: cmd
+        run: |
+          mkdir item-move-network-test
+          cl /nologo /std:c11 /O2 /W3 tests\item_move_network_test.c /Fe:item-move-network-test\test.exe /link ws2_32.lib
+          if errorlevel 1 exit /b 1
+          item-move-network-test\test.exe
       - name: Test item preview markup
         shell: cmd
         run: |
