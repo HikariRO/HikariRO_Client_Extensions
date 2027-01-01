@@ -143,18 +143,17 @@ int main(void) {
     int n=recv(receiver,actual,sizeof(actual),0);
     if(n!=bytes || actual[4]!=0 || memcmp(actual,fishing,4)) return fail("fishing HUD marker suppression");
     puts("PASS: actual Winsock receive path filters Attendance, Fishing, Fishing Album, Card Album, Cooking and Storage markers; ordinary bytes preserved.");
-    /* Verify the real extension's capability acknowledgement over the
-       loopback socket. It must not be a gameplay action. */
+    /* Regression: even an older emulator's login probe must NEVER
+       generate outgoing bytes. Wait beyond the original login delay. */
     if(!filtered(sender,receiver,"HROEQUIP|H|12345678|474D2049636869676F;"))
-        return fail("equipment capability record");
-    const char* ack="GM Ichigo : @hroequipui 12345678";
-    unsigned ack_len=4+(unsigned)strlen(ack);
-    if(!wait_bytes(sender,ack_len)) return fail("equipment capability acknowledgement");
-    char ack_packet[96];
-    n=recv(sender,ack_packet,sizeof(ack_packet),0);
-    if(n!=(int)ack_len || (unsigned char)ack_packet[0]!=0x8c ||
-       ack_packet[1]!=0 || (unsigned char)ack_packet[2]!=ack_len || ack_packet[3]!=0 ||
-       memcmp(ack_packet+4,ack,strlen(ack))) return fail("equipment capability packet layout");
+        return fail("legacy equipment capability record");
+    DWORD idle_start=GetTickCount();
+    do {pump();Sleep(25);} while(GetTickCount()-idle_start<2500);
+    u_long queued=0;
+    if(ioctlsocket(sender,FIONREAD,&queued)||queued)
+        return fail("unsolicited equipment login traffic");
+    if(IsWindowVisible(equipment_)) return fail("equipment window appeared at login");
+    puts("PASS: obsolete equipment login probe produced zero outgoing bytes.");
     const char* equipment_markers[]={
         "HROEQUIP|B|1|1234|2;",
         "HROEQUIP|L|1|0|546573742065717569706D656E74;",
@@ -165,11 +164,14 @@ int main(void) {
     };
     for(unsigned i=0;i<sizeof(equipment_markers)/sizeof(equipment_markers[0]);++i)
         if(!filtered(sender,receiver,equipment_markers[i])) return fail("equipment action suppression");
-    /* GUI runners can test a real click. Headless/locked runners still
-       verify the full private stream and exact acknowledgement above. */
+    /* A server-authorized session begins directly, without any ACK.
+       Headless/locked runners still verify the private stream. */
     SetForegroundWindow(owner_);
     DWORD gui_start=GetTickCount();
     do {pump();Sleep(25);} while(!IsWindowVisible(equipment_)&&GetTickCount()-gui_start<3000);
+    queued=0;
+    if(ioctlsocket(sender,FIONREAD,&queued)||queued)
+        return fail("unsolicited equipment action traffic");
     if(IsWindowVisible(equipment_)) {
         RECT client;GetClientRect(equipment_,&client);UpdateWindow(equipment_);
         SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(30,123));
@@ -182,7 +184,7 @@ int main(void) {
         puts("PASS: actual equipment window clicked a choice and emitted the exact NPC select response.");
     } else puts("Equipment GUI click skipped: runner did not grant foreground visibility.");
     if(!filtered(sender,receiver,"HROEQUIP|X|1;")) return fail("equipment session close record");
-    puts("PASS: actual equipment control records and capability packet; ordinary bytes preserved.");
+    puts("PASS: actual equipment control records, passive login, and ordinary bytes preserved.");
     closesocket(sender); closesocket(receiver); closesocket(listener);
     WSACleanup();
     /* The extension is process-lifetime, just like the normal RO client.

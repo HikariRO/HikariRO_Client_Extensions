@@ -47,11 +47,10 @@ static int hro_eq_decode(const char* hex,char* out,size_t cap) {
 	out[n/2]=0;
 	return 1;
 }
-static int hro_eq_hello(const char* record,uint32_t* nonce,char* name,size_t cap) {
-	if(strncmp(record,"H|",2)) return 0;
-	const char* p=record+2;
-	return hro_daily_number(&p,nonce,'|') && *nonce>=10000000u && *nonce<=99999999u &&
-		hro_eq_decode(p,name,cap) && name[0] && strlen(name)<=23;
+static int hro_eq_begin_fields(const char* p,uint32_t* serial,uint32_t* npc,uint32_t* kind) {
+	return hro_daily_number(&p,serial,'|')&&*serial&&
+		hro_daily_number(&p,npc,'|')&&*npc&&
+		hro_daily_number(&p,kind,0)&&*kind>=1&&*kind<=2;
 }
 /* Returns 1 for a complete new action, 2 for a new session/explicit close,
  * 0 for staging. Malformed records invalidate an incomplete action, never
@@ -63,9 +62,7 @@ static int hro_eq_record(HroEqProtocol* state,const char* record) {
 	const char* p=record+2;
 	if(record[0]=='B') {
 		uint32_t npc,kind;
-		if(!hro_daily_number(&p,&serial,'|')||!serial||
-			!hro_daily_number(&p,&npc,'|')||!npc||
-			!hro_daily_number(&p,&kind,0)||kind<1||kind>2) return 0;
+		if(!hro_eq_begin_fields(p,&serial,&npc,&kind)) return 0;
 		if(state->valid&&serial==v->serial&&npc==v->npc) return 0;
 		memset(state,0,sizeof(*state));
 		v->serial=serial;v->npc=npc;v->kind=kind;state->valid=1;
@@ -152,16 +149,6 @@ static size_t hro_eq_reply(const HroEqView* v,uint32_t choice,unsigned char out[
 	for(int i=0;i<4;++i) out[2+i]=(unsigned char)(v->npc>>(8*i));
 	if(v->type==HRO_EQ_MENU){out[6]=(unsigned char)choice;return 7;}
 	return 6;
-}
-/* 20250604 uses a native, unshuffled CZ_REQUEST_CHAT, no trailing NUL.
- * The name matches the exact server-provided character name bytes. */
-static size_t hro_eq_ack(uint32_t nonce,const char* name,unsigned char* out,size_t cap) {
-	if(nonce<10000000u||nonce>99999999u||!name[0]||strlen(name)>23||cap<5) return 0;
-	int n=snprintf((char*)out+4,cap-4,"%s : @hroequipui %u",name,(unsigned)nonce);
-	if(n<0||(size_t)n>=cap-4) return 0;
-	size_t total=4+(size_t)n;
-	out[0]=0x8c;out[1]=0;out[2]=(unsigned char)total;out[3]=(unsigned char)(total>>8);
-	return total;
 }
 typedef void (*HroEqRecordFn)(void*,const char*);
 static void hro_eq_wire_feed(HroEqWire* wire,const unsigned char* data,size_t len,HroEqRecordFn fn,void* context) {

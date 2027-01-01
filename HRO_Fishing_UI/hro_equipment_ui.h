@@ -225,7 +225,6 @@ static void equip_create_window(HINSTANCE instance) {
 }
 static void equip_update_window(void) {
 	if(!equip_window_)return;
-	equip_acknowledge();
 	unsigned long prev=equip_seen_generation_;
 	int active=equip_snapshot(&equip_view_,&equip_seen_generation_,&equip_ui_pending_,&equip_ui_failed_);
 	if(equip_view_.serial!=equip_ui_serial_||equip_view_.step!=equip_ui_step_) {

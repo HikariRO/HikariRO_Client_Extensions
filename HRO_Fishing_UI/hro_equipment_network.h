@@ -7,27 +7,28 @@ static HroEqProtocol equip_protocol_;
 static HroEqWire equip_wire_;
 static HroEqView equip_current_;
 static SOCKET equip_wire_socket_=INVALID_SOCKET,equip_socket_=INVALID_SOCKET;
-static SOCKET equip_ack_socket_=INVALID_SOCKET,equip_cap_socket_=INVALID_SOCKET;
-static uint32_t equip_ack_nonce_,equip_last_nonce_;
-static char equip_ack_name_[24];
+static SOCKET equip_cap_socket_=INVALID_SOCKET;
 static int equip_discard_,equip_visible_,equip_pending_,equip_failed_;
 static DWORD equip_action_started_,equip_pending_started_;
 static unsigned long equip_generation_;
 
 static void equip_record(void* context,const char* record) {
 	SOCKET socket=*(SOCKET*)context;
-	uint32_t nonce;char name[24];
-	if(hro_eq_hello(record,&nonce,name,sizeof(name))) {
-		if(socket==equip_ack_socket_&&nonce==equip_last_nonce_) return;
-		equip_ack_socket_=socket;equip_ack_nonce_=nonce;equip_last_nonce_=nonce;
-		equip_cap_socket_=INVALID_SOCKET;equip_visible_=equip_pending_=equip_failed_=0;
-		memset(&equip_protocol_,0,sizeof(equip_protocol_));++equip_generation_;
-		memcpy(equip_ack_name_,name,strlen(name)+1);
-		return;
+	/* No login handshake or synthetic chat command. A valid B record is
+	 * sent only when the server has enabled the renderer for this player.
+	 * Legacy H probes are ignored, including on an older test emulator. */
+	const int begin=record[0]=='B'&&record[1]=='|';
+	if(!begin&&socket!=equip_cap_socket_) return;
+	if(begin&&socket!=equip_cap_socket_) {
+		/* Do not switch sockets for a malformed or duplicate begin record. */
+		uint32_t serial,npc,kind;
+		const char* p=record+2;
+		if(!hro_eq_begin_fields(p,&serial,&npc,&kind)) return;
+		memset(&equip_protocol_,0,sizeof(equip_protocol_));
 	}
-	if(socket!=equip_cap_socket_) return;
 	int event=hro_eq_record(&equip_protocol_,record);
 	if(event==2) {
+		if(begin) equip_cap_socket_=socket;
 		equip_visible_=equip_pending_=equip_failed_=0;
 		equip_socket_=socket;
 		++equip_generation_;
@@ -109,7 +110,6 @@ static void equip_disconnected(SOCKET socket) {
 	if(socket==equip_wire_socket_) {
 		equip_wire_socket_=INVALID_SOCKET;equip_wire_.used=0;equip_discard_=0;
 	}
-	if(socket==equip_ack_socket_) {equip_ack_socket_=INVALID_SOCKET;equip_ack_nonce_=equip_last_nonce_=0;}
 	if(socket==equip_cap_socket_) equip_cap_socket_=INVALID_SOCKET;
 	if(socket==equip_socket_) {
 		equip_socket_=INVALID_SOCKET;equip_visible_=equip_pending_=equip_failed_=0;
@@ -136,19 +136,6 @@ static int equip_send(SOCKET socket,const unsigned char* packet,size_t length) {
 	if(done&&done!=length) shutdown(socket,SD_SEND);
 	ReleaseSRWLockExclusive(&daily_send_lock_);
 	return done==length;
-}
-
-/* Probe acknowledgement runs on the HUD thread, not inside the recv hook.
- * It carries only the server-supplied capability nonce, not a game action. */
-static void equip_acknowledge(void) {
-	AcquireSRWLockExclusive(&equip_lock_);
-	if(equip_ack_nonce_&&equip_ack_socket_!=INVALID_SOCKET) {
-		unsigned char packet[96];size_t n=hro_eq_ack(equip_ack_nonce_,equip_ack_name_,packet,sizeof(packet));
-		SOCKET socket=equip_ack_socket_;
-		equip_ack_nonce_=0;
-		if(n&&equip_send(socket,packet,n)) equip_cap_socket_=socket;
-	}
-	ReleaseSRWLockExclusive(&equip_lock_);
 }
 
 static void equip_submit(uint32_t serial,uint32_t step,uint32_t choice) {

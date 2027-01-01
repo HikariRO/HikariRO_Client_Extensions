@@ -3,11 +3,9 @@
 #include "../HRO_Fishing_UI/hro_equipment_protocol.h"
 
 static HroEqProtocol state;
-static int published,new_sessions,hello;
+static int published,new_sessions;
 static void record(void* context,const char* text) {
 	(void)context;
-	uint32_t nonce; char name[24];
-	if(hro_eq_hello(text,&nonce,name,sizeof(name))) {++hello;return;}
 	int event=hro_eq_record(&state,text);
 	published+=event==1;new_sessions+=event==2;
 }
@@ -26,10 +24,11 @@ static void emit(HroEqWire* wire,const char* text) {
 }
 int main(void) {
 	HroEqWire wire={0};unsigned char raw[96];
-	emit(&wire,"H|12345678|474D2049636869676F");assert(hello==1);
-	size_t n=hro_eq_ack(12345678,"GM Ichigo",raw,sizeof(raw));
-	assert(n==4+strlen("GM Ichigo : @hroequipui 12345678")&&raw[0]==0x8c&&raw[2]==n);
-	assert(!hro_eq_ack(0,"GM Ichigo",raw,sizeof(raw)));
+	/* Old login probes and incomplete/malformed begin records must do nothing. */
+	emit(&wire,"H|12345678|474D2049636869676F");
+	emit(&wire,"B|0|1234|2");emit(&wire,"B|1|0|2");emit(&wire,"B|1|1234|3");
+	emit(&wire,"A|1|1|1|1");emit(&wire,"R|1|1|1|41");emit(&wire,"E|1|1");
+	assert(!state.valid&&!published&&!new_sessions);
 	emit(&wire,"B|1|1234|2");assert(new_sessions==1);
 	emit(&wire,"L|1|108675|496E66696E697479205374617220457373656E6365");
 	emit(&wire,"T|1|0|20287465737429");
@@ -60,6 +59,6 @@ int main(void) {
 	emit(&wire,"A|2|1|1|255");assert(!state.building);
 	emit(&wire,"A|2|1|1|1");emit(&wire,"R|2|1|1|41");emit(&wire,"R|2|1|1|42");emit(&wire,"E|2|1");assert(published==3);
 	emit(&wire,"A|2|2|1|1");emit(&wire,"R|2|2|1|41");emit(&wire,"E|2|2");assert(published==4);
-	puts("Equipment protocol: capability, fragmentation, icons, invalid/stale actions and native replies passed.");
+	puts("Equipment protocol: ignored old probes, fragmentation, icons, invalid/stale actions and native replies passed.");
 	return 0;
 }
