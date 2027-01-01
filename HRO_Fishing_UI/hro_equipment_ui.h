@@ -163,11 +163,16 @@ static void equip_draw(HDC dc,RECT r) {
 	uint32_t shown_lines=equip_view_.line_count;
 	/* Nothing is sent on a local equipment click. The common server
 	 * preview becomes visible only for a valid selected target. */
-	if(equip_layout_.direct&&!hro_eq_primary_choice(&equip_view_,&equip_layout_,equip_selected_))shown_lines=0;
+	const HroEqLine* detail_lines=equip_view_.lines;
+	if(equip_layout_.direct) {
+		uint32_t choice=hro_eq_primary_choice(&equip_view_,&equip_layout_,equip_selected_);
+		detail_lines=choice?hro_eq_preview_lines(&equip_view_,choice,&shown_lines):NULL;
+		if(!detail_lines)shown_lines=0;
+	}
 	int pane_width=lines.right-lines.left-12;
 	for(uint32_t i=0;i<shown_lines;++i) {
-		char plain[HRO_EQ_TEXT];equip_plain(equip_view_.lines[i].text,plain,sizeof(plain));
-		heights[i]=equip_detail_height(dc,pane_width,&equip_view_.lines[i],plain);
+		char plain[HRO_EQ_TEXT];equip_plain(detail_lines[i].text,plain,sizeof(plain));
+		heights[i]=equip_detail_height(dc,pane_width,&detail_lines[i],plain);
 		total+=heights[i];
 	}
 	int visible=lines.bottom-lines.top-2;
@@ -177,7 +182,7 @@ static void equip_draw(HDC dc,RECT r) {
 	if(save) {
 		IntersectClipRect(dc,lines.left+1,lines.top+1,lines.right-8,lines.bottom-1);
 		for(uint32_t i=0;i<shown_lines;++i) {
-			HroEqLine* line=&equip_view_.lines[i];int h=heights[i];
+			const HroEqLine* line=&detail_lines[i];int h=heights[i];
 			if(y+h>lines.top&&y<lines.bottom) {
 				RECT icon={lines.left+6,y+2,lines.left+33,y+29};
 				equip_icon(dc,icon,line->item);
@@ -193,7 +198,7 @@ static void equip_draw(HDC dc,RECT r) {
 	if(!shown_lines) {
 		RECT hint={lines.left+8,lines.top+8,lines.right-8,lines.bottom-8};
 		const char* message=equip_layout_.direct?
-			(equip_view_.inline_ready?"Select equipment to view possible results.":"Preview unavailable. Close and reopen."):
+			((equip_view_.inline_ready||equip_view_.rows_ready)?"Select an option to view possible results.":"Preview unavailable. Close and reopen."):
 			has_rows?"Choose an available option.":"Waiting for the server.";
 		equip_text(dc,hint,message,RGB(95,115,123),DT_WORDBREAK);
 	}

@@ -16,9 +16,13 @@
 enum HroEqAction { HRO_EQ_MENU=1, HRO_EQ_NEXT=2, HRO_EQ_CLOSE=3 };
 typedef struct HroEqRow { uint32_t item; char text[HRO_EQ_LABEL]; int received; } HroEqRow;
 typedef struct HroEqLine { uint32_t item; char text[HRO_EQ_TEXT]; } HroEqLine;
+#define HRO_EQ_PREVIEW_ROWS 8
+typedef struct HroEqRowPreview { uint32_t ordinal,count; HroEqLine lines[HRO_EQ_MAX_LINES]; } HroEqRowPreview;
 typedef struct HroEqView {
 	uint32_t serial,npc,kind,step,type,count,line_count;
-	int inline_ready;
+	int inline_ready,rows_ready;
+	uint32_t preview_count;
+	HroEqRowPreview previews[HRO_EQ_PREVIEW_ROWS];
 	HroEqRow rows[HRO_EQ_MAX_ROWS];
 	HroEqLine lines[HRO_EQ_MAX_LINES];
 } HroEqView;
@@ -26,7 +30,7 @@ typedef struct HroEqProtocol {
 	HroEqView work;
 	uint32_t icons[HRO_EQ_MAX_ROWS];
 	int valid, building, published;
-	int preview_phase;
+	int preview_phase,row_phase;
 } HroEqProtocol;
 typedef struct HroEqWire { unsigned char bytes[HRO_EQ_MAX_PACKET]; size_t used; } HroEqWire;
 
@@ -54,6 +58,67 @@ static int hro_eq_begin_fields(const char* p,uint32_t* serial,uint32_t* npc,uint
 		hro_daily_number(&p,npc,'|')&&*npc&&
 		hro_daily_number(&p,kind,0)&&*kind>=1&&*kind<=2;
 }
+/* New per-row metadata is transported via existing L/T packets.
+ * It remains separate from the shared YAML preview and is fail-closed. */
+static const HroEqLine* hro_eq_preview_lines(const HroEqView* v,uint32_t ordinal,uint32_t* count) {
+	*count=0;
+	if(v->rows_ready) {
+		for(uint32_t i=0;i<v->preview_count;++i) {
+			if(v->previews[i].ordinal==ordinal) {
+				*count=v->previews[i].count;
+				return v->previews[i].lines;
+			}
+		}
+	}
+	if(v->inline_ready){*count=v->line_count;return v->lines;}
+	return NULL;
+}
+static void hro_eq_clear_previews(HroEqProtocol* state) {
+	state->work.rows_ready=0;state->work.preview_count=0;state->row_phase=0;
+}
+static int hro_eq_row_record(HroEqProtocol* state,char type,uint32_t item,const char* text) {
+	HroEqView* v=&state->work;
+	if(type=='L'&&!item&&!strcmp(text,"@HROEQ3:BEGIN")) {
+		state->row_phase=(!state->row_phase&&!state->preview_phase&&!v->line_count&&!state->building)?1:-1;
+		v->rows_ready=0;v->inline_ready=0;v->preview_count=0;return 1;
+	}
+	if(!state->row_phase) return 0;
+	if(state->row_phase<0)return 1;
+	if(type=='L'&&!item&&!strncmp(text,"@HROEQ3:ROW:",12)) {
+		const char* p=text+12;uint32_t ordinal;
+		if(state->row_phase!=1||v->preview_count>=HRO_EQ_PREVIEW_ROWS||
+			!hro_daily_number(&p,&ordinal,0)||!ordinal||ordinal>HRO_EQ_MAX_ROWS)goto invalid;
+		for(uint32_t i=0;i<v->preview_count;++i)if(v->previews[i].ordinal==ordinal)goto invalid;
+		HroEqRowPreview* row=&v->previews[v->preview_count++];
+		row->ordinal=ordinal;row->count=0;state->row_phase=2;return 1;
+	}
+	if(type=='L'&&!item&&!strcmp(text,"@HROEQ3:ENDROW")) {
+		if(state->row_phase!=2||!v->previews[v->preview_count-1].count)goto invalid;
+		state->row_phase=1;return 1;
+	}
+	if(type=='L'&&!item&&!strcmp(text,"@HROEQ3:END")) {
+		if(state->row_phase!=1||!v->preview_count)goto invalid;
+		v->rows_ready=1;state->row_phase=3;return 1;
+	}
+	if(state->row_phase!=2)goto invalid;
+	{
+		HroEqRowPreview* row=&v->previews[v->preview_count-1];
+		if(type=='L') {
+			if(row->count>=HRO_EQ_MAX_LINES)goto invalid;
+			HroEqLine* l=&row->lines[row->count++];
+			l->item=item;strcpy(l->text,text);
+		}else {
+			if(!row->count||item)goto invalid;
+			HroEqLine* l=&row->lines[row->count-1];
+			size_t a=strlen(l->text),b=strlen(text);
+			if(a+b>=sizeof(l->text))goto invalid;
+			memcpy(l->text+a,text,b+1);
+		}
+	}
+	return 1;
+invalid:
+	state->row_phase=-1;v->rows_ready=0;return 1;
+}
 /* Returns 1 for a complete new action, 2 for a new session/explicit close,
  * 0 for staging. Malformed records invalidate an incomplete action, never
  * publish a partly decoded menu. */
@@ -74,17 +139,19 @@ static int hro_eq_record(HroEqProtocol* state,const char* record) {
 	if(record[0]=='X'||record[0]=='K') {
 		if(!hro_daily_number(&p,&serial,0)||serial!=v->serial) return 0;
 		if(record[0]=='X') {state->valid=0;state->published=0;return 2;}
-		v->line_count=0;v->inline_ready=0;state->preview_phase=0;return 0;
+		v->line_count=0;v->inline_ready=0;state->preview_phase=0;hro_eq_clear_previews(state);return 0;
 	}
 	if(!hro_daily_number(&p,&serial,'|')||serial!=v->serial) return 0;
 	switch(record[0]) {
 	case 'L': case 'T': {
-		if(!hro_daily_number(&p,&item,'|')) return 0;
+		if(!hro_daily_number(&p,&item,'|')) {if(state->row_phase){state->row_phase=-1;v->rows_ready=0;}return 0;}
 		char text[HRO_EQ_LABEL];
 		if(!hro_eq_decode(p,text,sizeof(text))) {
 			if(state->preview_phase) {state->preview_phase=-1;v->inline_ready=0;}
+			if(state->row_phase) {state->row_phase=-1;v->rows_ready=0;}
 			return 0;
 		}
+		if(hro_eq_row_record(state,record[0],item,text))return 0;
 		/* Reuse the current server's L/T transport; these exact, iconless
 		 * sentinels are consumed as metadata only in YAML Lapine views.
 		 * The representative item's current options are intentionally
@@ -164,6 +231,7 @@ static void hro_eq_after_reply(HroEqProtocol* state) {
 		state->work.line_count=0;
 		state->work.inline_ready=0;
 		state->preview_phase=0;
+		hro_eq_clear_previews(state);
 	}
 }
 /* Codes and offsets are the standard unshuffled 20250604 NPC responses.

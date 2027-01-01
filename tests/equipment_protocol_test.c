@@ -122,8 +122,64 @@ static void inline_preview_test(void) {
 	memset(&state,0,sizeof(state));published=new_sessions=0;
 	puts("Equipment inline preview: shared YAML ranges, original ordinals, local selection, pagination and fail-closed preview passed.");
 }
+static void row_preview_test(void) {
+	HroEqWire wire={0};HroEqPresentation layout;unsigned char packet[7];
+	memset(&state,0,sizeof(state));published=new_sessions=0;
+	const char* records[]={
+		"B|20|1234|1",
+		"K|20",
+		"L|20|0|4048524F4551333A424547494E",
+		"L|20|0|4048524F4551333A524F573A32",
+		"L|20|123|526573756C743A20456E6368616E742041",
+		"L|20|0|436F73743A203120782053746F6E65",
+		"L|20|0|4048524F4551333A454E44524F57",
+		"L|20|0|4048524F4551333A524F573A33",
+		"L|20|124|526573756C743A20456E6368616E742042",
+		"L|20|0|436F73743A203520782053746F6E65",
+		"L|20|0|4048524F4551333A454E44524F57",
+		"L|20|0|4048524F4551333A454E44",
+		"I|20|2|123",
+		"I|20|3|124",
+		"A|20|1|1|4",
+		"R|20|1|1|43616E63656C",
+		"R|20|1|2|4170706C7920746F20456E6368616E742041",
+		"R|20|1|3|4170706C7920746F20456E6368616E742042",
+		"R|20|1|4|4E6578742070616765",
+		"E|20|1",
+	};
+	for(size_t i=0;i<sizeof(records)/sizeof(records[0]);++i)emit(&wire,records[i]);
+	assert(published==1&&state.work.rows_ready&&state.work.preview_count==2);
+	hro_eq_present(&state.work,&layout);
+	assert(layout.direct&&layout.count==3);
+	assert(!hro_eq_primary_choice(&state.work,&layout,-1));
+	uint32_t n=0;
+	const HroEqLine* details=hro_eq_preview_lines(&state.work,2,&n);
+	assert(n==2&&details[0].item==123&&!strcmp(details[1].text,"Cost: 1 x Stone"));
+	details=hro_eq_preview_lines(&state.work,3,&n);
+	assert(n==2&&details[0].item==124&&!strcmp(details[1].text,"Cost: 5 x Stone"));
+	assert(hro_eq_primary_choice(&state.work,&layout,0)==2);
+	assert(hro_eq_reply(&state.work,hro_eq_primary_choice(&state.work,&layout,1),packet)==7&&packet[6]==3);
+	assert(!hro_eq_primary_choice(&state.work,&layout,2)&&hro_eq_navigation_choice(&state.work,&layout,2)==4);
+	state.work.previews[1].ordinal=5;
+	assert(!hro_eq_primary_choice(&state.work,&layout,1));
+	hro_eq_after_reply(&state);
+	assert(!state.work.rows_ready&&!state.row_phase);
+	/* Duplicate/incomplete metadata must prevent applying. */
+	emit(&wire,"K|20");
+	emit(&wire,"L|20|0|4048524F4551333A424547494E");
+	emit(&wire,"L|20|0|4048524F4551333A524F573A32");
+	emit(&wire,"L|20|0|456666656374");
+	emit(&wire,"L|20|0|4048524F4551333A454E44524F57");
+	emit(&wire,"L|20|0|4048524F4551333A524F573A32");
+	emit(&wire,"L|20|0|456666656374");
+	emit(&wire,"L|20|0|4048524F4551333A454E44524F57");
+	emit(&wire,"L|20|0|4048524F4551333A454E44");
+	assert(!state.work.rows_ready&&state.row_phase<0);
+	memset(&state,0,sizeof(state));published=new_sessions=0;
+	puts("Equipment per-row previews: independent costs/results, ordinals and invalid metadata passed.");
+}
 int main(void) {
-	presentation_test();inline_preview_test();
+	presentation_test();inline_preview_test();row_preview_test();
 	HroEqWire wire={0};unsigned char raw[96];
 	/* Old login probes and incomplete/malformed begin records must do nothing. */
 	emit(&wire,"H|12345678|474D2049636869676F");

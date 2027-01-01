@@ -29,7 +29,7 @@ static void hro_eq_present(const HroEqView* view,HroEqPresentation* out) {
 	if(view->type!=HRO_EQ_MENU||view->count>HRO_EQ_MAX_ROWS) return;
 	for(uint32_t i=0;i<view->count;++i) {
 		if(!hro_eq_cancel_row(&view->rows[i])) out->ordinal[out->count++]=i+1;
-		if(view->kind==2&&hro_eq_direct_label(&view->rows[i]))out->direct=1;
+		if(hro_eq_direct_label(&view->rows[i]))out->direct=1;
 	}
 	/* Only an unambiguous binary confirmation is promoted to the footer.
 	 * A one-item selection still requires a deliberate selection. */
@@ -46,7 +46,10 @@ static uint32_t hro_eq_primary_choice(const HroEqView* view,const HroEqPresentat
 	if(layout->confirm) return layout->confirm;
 	if(selected<0||(uint32_t)selected>=layout->count)return 0;
 	uint32_t choice=layout->ordinal[selected];
-	if(layout->direct&&(!view->inline_ready||!hro_eq_direct_row(&view->rows[choice-1])))return 0;
+	if(layout->direct) {
+		uint32_t n=0;
+		if(!hro_eq_direct_row(&view->rows[choice-1])||!hro_eq_preview_lines(view,choice,&n)||!n)return 0;
+	}
 	return choice;
 }
 static uint32_t hro_eq_navigation_choice(const HroEqView* view,const HroEqPresentation* layout,int selected) {

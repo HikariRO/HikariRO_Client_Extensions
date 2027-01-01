@@ -2,7 +2,7 @@
 
 Paired test branches: emulator `hro_endgame_equipment_qol`, extensions
 `hro_equipment_enhancement_ui`. The client extension resource version is
-27.3.3.0. The installed 20250604 client and its existing itemInfo / GRFs
+27.3.4.0. The installed 20250604 client and its existing itemInfo / GRFs
 provide item icons. No EXE, GRF, Lua/LUB or item DB changes are required.
 
 ## Architecture
@@ -51,37 +51,38 @@ one direct confirmation button, keeping the server-provided ordinal. All
 other choices (including page navigation) keep their original ordinals.
 Result panels use a smaller size and details use wrapped-text heights.
 
-The single-window YAML Lapine test is enabled with `@hroequipui on preview`.
-The script advertises direct Apply rows and a common read-only YAML preview
-using reserved, hex-encoded L/T sentinels. Equipment selection is local,
-shows the server's actual possible result ranges and consumes nothing.
-Only Apply sends the original server ordinal; the script revalidates the
-original identity/rules token and executes its existing transaction. Page
-navigation does not apply an item. The old `@hroequipui on` flow remains
-available for older test DLLs. Missing preview metadata disables Apply.
-Fixed Lapines and multi-stage enchantment menus retain their existing flow.
-No automatic packet is sent at login, during selection or after Apply. It uses existing local
-icons and readable fallbacks, not the native client enchant/Lapine LUA. The legacy confirmation shows current options and configured ranges from
-the actual group. Inline mode deliberately shows the shared possible ranges,
-not the representative equipment's old options. Entries beyond the first
-24 distinct possibilities are summarized. Probabilities are not inferred from relative weights.
+The unified renderer is enabled with `@hroequipui on` (the former
+`on preview` spelling is an alias). A shared YAML preview is retained for
+Lapine devices. Fixed Lapines and all five custom enchantment modes publish
+per-choice metadata via `@HROEQ3:BEGIN`, `@HROEQ3:ROW:<ordinal>`,
+`@HROEQ3:ENDROW` and `@HROEQ3:END`, in the existing L/T transport.
+Selecting a row only changes local details, including the actual costs,
+result or pool, and current enchantment/next level where relevant. Apply
+submits the original ordinal exactly once. Page navigation is nonmutating.
+Missing or invalid matching preview data disables Apply. For guaranteed
+enchants a target-equipment choice is retained when multiple targets exist.
+Ordinary NPC introductions, crafting menus and official windows remain.
+Normal random previews expose YAML outcome names, not inferred probability
+weights. The shared YAML preview summarizes beyond 24 distinct ranges;
+per-choice enchant result previews summarize beyond 42 names. This is a
+display limit only, not a change to the actual rules.
 
 ## Deploy and test
 
-1. If the presentation builtins from the previous test build are already
-   compiled, update the emulator test branch and reload scripts; no new
-   C++ compilation is required. Otherwise build and restart the map server.
+1. Update the emulator test branch, build and restart the map server.
+   The normal-random enchantment preview exports its outcome names from
+   the loaded YAML; its execution/token semantics are unchanged.
 2. Build the x86 DLL with `HRO_Fishing_UI/build_x86.bat`, or use the verified
    GitHub Actions artifact `HikariRO-Equipment-ddraw-x86` when the entire
    build/attestation/Defender/ClamAV workflow succeeds. Back up the previous
    DLL and replace it beside raghikari.exe with the game closed.
 3. Relog and wait at least ten seconds. Confirm no disconnect, no
    automatic visual window, and normal inventory/Attendance use. Check
-   the existing item or NPC in classic mode first. Type `@hroequipui on preview` with DLL 27.3.3.0 while not interacting with
-   an NPC, then reopen the YAML Lapine item to test the single-window flow.
-   Use `@hroequipui on` to test the previous visual flow. `@hroequipui off` restores classic menus for
-   this login. If a graphical offer has timed out, wait for the server NPC
-   timeout or relog before reopening.
+   the existing item or NPC in classic mode first. Type `@hroequipui on`
+   with DLL 27.3.4.0 while not interacting with an NPC, then reopen the item
+   or custom enchant dialogue. `@hroequipui off` restores classic menus.
+   Do not enable visual mode with older DLLs. If a graphical offer has
+   timed out, wait for the server NPC timeout or relog before reopening.
 4. Test Infinity Star Essence 108675: menu, page changes, item identity,
    current options, range list, cards, refine/grade, cancel, repeat use,
    confirm once, changed inventory, and success/failure messages.
