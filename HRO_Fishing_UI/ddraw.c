@@ -769,8 +769,10 @@ static int strip_card_chat_packets(char* data, int length) {
 }
 
 #include "hro_daily_network.h"
+#include "hro_equipment_network.h"
 
 static int WSAAPI hooked_closesocket(SOCKET socket) {
+	equip_disconnected(socket);
 	daily_disconnected(socket);
 	return real_closesocket(socket);
 }
@@ -781,12 +783,15 @@ static int WSAAPI hooked_recv(SOCKET s, char* buffer, int length, int flags) {
 		int result = real_recv(s, buffer, length, flags);
 		if (result <= 0) {
 			int error = result == SOCKET_ERROR ? WSAGetLastError() : 0;
-			if (result == 0 || (error != WSAEWOULDBLOCK && error != WSAEINTR))
+			if (result == 0 || (error != WSAEWOULDBLOCK && error != WSAEINTR)) {
+				equip_disconnected(s);
 				daily_disconnected(s);
+			}
 			if (result == SOCKET_ERROR) WSASetLastError(error);
 			return result;
 		}
 		result = daily_receive(s, buffer, result);
+		if (result) result = equip_receive(s, buffer, result);
 		if (!result) continue;
 		parse_marker(buffer, result);
 		result = strip_card_chat_packets(buffer, result);
@@ -798,6 +803,7 @@ static int WSAAPI hooked_recv(SOCKET s, char* buffer, int length, int flags) {
 }
 
 static int WSAAPI hooked_send(SOCKET socket, const char* buffer, int length, int flags) {
+	equip_observe_send(socket, buffer, length);
 	// Keep the exact client-generated packet for a successful Recipe Book
 	// command. Replaying this packet avoids reopening RO's chat for repeats.
 	static const char prefix[] = "@hrocook ";
@@ -868,12 +874,16 @@ static int WSAAPI hooked_wsarecv(SOCKET socket, LPWSABUF buffers, DWORD count,
 	for (;;) {
 		int result = real_wsarecv(socket, buffers, count, received, flags, overlapped, completion);
 		if (result != 0 || !received || *received == 0 || overlapped) {
-			if (!overlapped && result == 0 && received && *received == 0)
+			if (!overlapped && result == 0 && received && *received == 0) {
+				equip_disconnected(socket);
 				daily_disconnected(socket);
+			}
 			else if (result == SOCKET_ERROR) {
 				int error = WSAGetLastError();
-				if (!overlapped && error != WSAEWOULDBLOCK && error != WSAEINTR)
+				if (!overlapped && error != WSAEWOULDBLOCK && error != WSAEINTR) {
+					equip_disconnected(socket);
 					daily_disconnected(socket);
+				}
 				WSASetLastError(error);
 			}
 			return result;
@@ -891,6 +901,7 @@ static int WSAAPI hooked_wsarecv(SOCKET socket, LPWSABUF buffers, DWORD count,
 			copied += chunk;
 		}
 		copied = (DWORD)daily_receive(socket, contiguous, (int)copied);
+		if (copied) copied = (DWORD)equip_receive(socket, contiguous, (int)copied);
 		if (copied) parse_marker(contiguous, (int)copied);
 		DWORD kept = copied ? (DWORD)strip_card_chat_packets(contiguous, (int)copied) : 0;
 		DWORD source = 0;
@@ -3142,6 +3153,7 @@ static LRESULT CALLBACK cooking_book_proc(HWND window, UINT message, WPARAM w, L
 }
 
 #include "hro_daily_ui.h"
+#include "hro_equipment_ui.h"
 
 static DWORD WINAPI hud_thread(void* unused) {
 	(void)unused;
@@ -3231,6 +3243,7 @@ static DWORD WINAPI hud_thread(void* unused) {
 			daily_window_, NULL, info_class.hInstance, NULL);
 		if (daily_info_window_) SetLayeredWindowAttributes(daily_info_window_, 0, 255, LWA_ALPHA);
 	}
+	equip_create_window(wc.hInstance);
 	MSG message;
 	for (;;) {
 		while (PeekMessageA(&message, NULL, 0, 0, PM_REMOVE)) {
@@ -3248,6 +3261,7 @@ static DWORD WINAPI hud_thread(void* unused) {
 				SetWindowLongPtrA(card_album_, GWLP_HWNDPARENT, (LONG_PTR)game_);
 				SetWindowLongPtrA(cooking_book_, GWLP_HWNDPARENT, (LONG_PTR)game_);
 				if (daily_window_) SetWindowLongPtrA(daily_window_, GWLP_HWNDPARENT, (LONG_PTR)game_);
+				if (equip_window_) SetWindowLongPtrA(equip_window_, GWLP_HWNDPARENT, (LONG_PTR)game_);
 				daily_hide();
 				log_line("HikariRO game window updated.");
 			}
@@ -3315,6 +3329,7 @@ static DWORD WINAPI hud_thread(void* unused) {
 		} else ShowWindow(cooking_book_, SW_HIDE);
 		daily_update_window();
 		daily_info_update_window();
+		equip_update_window();
 		Sleep(33);
 	}
 }

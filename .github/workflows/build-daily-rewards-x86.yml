@@ -1,8 +1,9 @@
-name: Build and verify Attendance Check x86 extension
+name: Build and verify HikariRO x86 extension
 on:
   push:
     branches:
       - hro_daily_rewards_ui
+      - hro_equipment_enhancement_ui
   workflow_dispatch:
 
 permissions:
@@ -32,6 +33,12 @@ jobs:
           cl /nologo /std:c11 /W3 tests\daily_protocol_test.c /Fe:daily_protocol_test.exe
           if errorlevel 1 exit /b 1
           daily_protocol_test.exe
+      - name: Test equipment renderer protocol
+        shell: cmd
+        run: |
+          cl /nologo /std:c11 /W3 tests\equipment_protocol_test.c /Fe:equipment_protocol_test.exe
+          if errorlevel 1 exit /b 1
+          equipment_protocol_test.exe
       - name: Test item preview markup
         shell: cmd
         run: |
@@ -255,7 +262,7 @@ jobs:
       - name: Publish only after all checks pass
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: HikariRO-Attendance-ddraw-x86
+          name: ${{ github.ref_name == 'hro_equipment_enhancement_ui' && 'HikariRO-Equipment-ddraw-x86' || 'HikariRO-Attendance-ddraw-x86' }}
           path: |
             candidate/ddraw.dll
             candidate/SHA256SUMS.txt
