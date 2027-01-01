@@ -8,7 +8,7 @@ provide item icons. No EXE, GRF, Lua/LUB or item DB changes are required.
 ## Architecture
 
 The custom Enchant/Lapine entry points keep the existing script workflow,
-inventory indices and server-side validation. An opt-in renderer in
+inventory indices and server-side validation. A server-configured renderer in
 `src/custom/hro_equipment_dialog.inc` substitutes only the outbound
 presentation of the central functions. Ordinary NPC dialogs, native
 Enchantment/Lapine handlers and the existing Attendance, Fishing, albums
@@ -19,16 +19,16 @@ Classic pre-menu Next prompts are collapsed into one visual selection screen.
 This is a sequence of visual screens, not a reconstruction of the native
 window or a new engine. The client does not drag game inventory objects.
 
-For this regression-test build, no equipment handshake is sent at login.
-The prior synthetic chat acknowledgement was implicated in a live
-unsupported-packet disconnect. The player explicitly enables the renderer
-with the native in-game command `@hroequipui on` after installing the matching
-DLL. The first valid B record from the server opens the visual session.
-Older DLLs should leave the classic interface enabled. `@hroequipui off`
-restores classic menus; each login defaults to classic. Legacy H probes
-are ignored by the DLL, with no outgoing acknowledgement. The renderer is
-locally disabled on disconnect and the server excludes unsupported packet
-versions or nonzero packet-obfuscation keys.
+No equipment handshake is sent at login. The prior synthetic chat
+acknowledgement was implicated in a live unsupported-packet disconnect.
+The server selects the default globally in `conf/import/battle_conf.txt`:
+`hro_equipment_visual_ui: yes` enables the visual window;
+`no` retains classic confirmation menus. There is no player command.
+The first valid B record from the server opens the visual session.
+Distribute DLL 27.3.4.0 or newer before enabling the visual setting.
+Legacy H probes are ignored by the DLL, with no outgoing acknowledgement.
+The renderer is locally disabled on disconnect and the server excludes
+unsupported packet versions or nonzero packet-obfuscation keys.
 
 Private 0x008e frames start with `HROEQUIP|` and end with `;`. Fields are
 bounded and text is hexadecimal encoded to prevent delimiter collisions.
@@ -51,8 +51,7 @@ one direct confirmation button, keeping the server-provided ordinal. All
 other choices (including page navigation) keep their original ordinals.
 Result panels use a smaller size and details use wrapped-text heights.
 
-The unified renderer is enabled with `@hroequipui on` (the former
-`on preview` spelling is an alias). A shared YAML preview is retained for
+The unified renderer is enabled by the server-wide configuration. A shared YAML preview is retained for
 Lapine devices. Fixed Lapines and all five custom enchantment modes publish
 per-choice metadata via `@HROEQ3:BEGIN`, `@HROEQ3:ROW:<ordinal>`,
 `@HROEQ3:ENDROW` and `@HROEQ3:END`, in the existing L/T transport.
@@ -77,19 +76,21 @@ display limit only, not a change to the actual rules.
    build/attestation/Defender/ClamAV workflow succeeds. Back up the previous
    DLL and replace it beside raghikari.exe with the game closed.
 3. Relog and wait at least ten seconds. Confirm no disconnect, no
-   automatic visual window, and normal inventory/Attendance use. Check
-   the existing item or NPC in classic mode first. Type `@hroequipui on`
-   with DLL 27.3.4.0 while not interacting with an NPC, then reopen the item
-   or custom enchant dialogue. `@hroequipui off` restores classic menus.
-   Do not enable visual mode with older DLLs. If a graphical offer has
-   timed out, wait for the server NPC timeout or relog before reopening.
+   automatic visual window, and normal inventory/Attendance use. Verify
+   `hro_equipment_visual_ui: yes` on the test server, then open a custom
+   item or enchantment NPC without any command. Set the global option
+   to no and reload the battle configuration or restart the map server
+   to test classic confirmation. Do not enable visual mode with older
+   DLLs. If a graphical offer has timed out, wait for the server NPC
+   timeout or relog before reopening.
 4. Test Infinity Star Essence 108675: menu, page changes, item identity,
    current options, range list, cards, refine/grade, cancel, repeat use,
    confirm once, changed inventory, and success/failure messages.
 5. Test fixed Depth artifacts, accessories and Shadow Magic Books via
-   their existing NPCs; eligible legacy quick-use devices defer to the
-   same confirmation when the visual interface is explicitly enabled. The
-   Depth/Shadow access restrictions in the quick-use script are unchanged.
+   their existing NPCs; eligible legacy quick-use devices always defer to
+   the same confirmation, even when classic menus are selected. Check
+   invalid equipment, no consumption before confirmation, and cancel. The
+   Depth/Shadow NPC restrictions in the quick-use script are unchanged.
 6. Test guaranteed, random, reset, random-upgrade and guaranteed-upgrade
    enchantment modes (including Garden and Signet). Check the same materials,
    chances, slots and result validation as the classic renderer.
