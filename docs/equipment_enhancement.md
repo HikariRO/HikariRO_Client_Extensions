@@ -2,7 +2,7 @@
 
 Paired test branches: emulator `hro_endgame_equipment_qol`, extensions
 `hro_equipment_enhancement_ui`. The client extension resource version is
-27.3.4.0. The installed 20250604 client and its existing itemInfo / GRFs
+27.3.5.0. The installed 20250604 client and its existing itemInfo / GRFs
 provide item icons. No EXE, GRF, Lua/LUB or item DB changes are required.
 
 ## Architecture
@@ -25,7 +25,7 @@ The server selects the default globally in `conf/import/battle_conf.txt`:
 `hro_equipment_visual_ui: yes` enables the visual window;
 `no` retains classic confirmation menus. There is no player command.
 The first valid B record from the server opens the visual session.
-Distribute DLL 27.3.4.0 or newer before enabling the visual setting.
+Distribute DLL 27.3.5.0 or newer before enabling the visual setting.
 Legacy H probes are ignored by the DLL, with no outgoing acknowledgement.
 The renderer is locally disabled on disconnect and the server excludes
 unsupported packet versions or nonzero packet-obfuscation keys.
@@ -52,15 +52,29 @@ other choices (including page navigation) keep their original ordinals.
 Result panels use a smaller size and details use wrapped-text heights.
 
 The unified renderer is enabled by the server-wide configuration. A shared YAML preview is retained for
-Lapine devices. Fixed Lapines and all five custom enchantment modes publish
+Lapine devices. Fixed Lapines, random enchants and resets publish
 per-choice metadata via `@HROEQ3:BEGIN`, `@HROEQ3:ROW:<ordinal>`,
 `@HROEQ3:ENDROW` and `@HROEQ3:END`, in the existing L/T transport.
 Selecting a row only changes local details, including the actual costs,
 result or pool, and current enchantment/next level where relevant. Apply
 submits the original ordinal exactly once. Page navigation is nonmutating.
-Missing or invalid matching preview data disables Apply. For guaranteed
-enchants a target-equipment choice is retained when multiple targets exist.
-Ordinary NPC introductions, crafting menus and official windows remain.
+Missing or invalid matching preview data disables Apply. Guaranteed
+enchants and both upgrade modes publish grouped metadata using
+`@HROEQ4:BEGIN`, `@HROEQ4:ROW:<ordinal>:<inventory-key>`,
+`@HROEQ4:ENDROW` and `@HROEQ4:END`. Each row starts with its actual
+equipment identity; the left pane selects one inventory instance and
+the right pane lists only that instance's enchantments or upgrade slots.
+Selection is local; switching equipment clears the result selection.
+The lower right pane shows the chosen result/cost. Apply requires an
+explicit result selection and submits the original ordinal. A grouped
+page contains at most 32 operations; groups are kept together when
+possible. Older DLLs cannot apply grouped previews.
+The custom enchantment entry point closes the native NPC dialog and
+waits for its acknowledgement before starting a fresh controller event.
+Official windows and crafting menus remain unchanged.
+The owned non-topmost equipment window stays visible while the game is
+visible, even when focus moves to another application; minimizing hides
+it with the game. It does not force itself above other applications.
 Normal random previews expose YAML outcome names, not inferred probability
 weights. The shared YAML preview summarizes beyond 24 distinct ranges;
 per-choice enchant result previews summarize beyond 42 names. This is a
@@ -92,8 +106,13 @@ display limit only, not a change to the actual rules.
    invalid equipment, no consumption before confirmation, and cancel. The
    Depth/Shadow NPC restrictions in the quick-use script are unchanged.
 6. Test guaranteed, random, reset, random-upgrade and guaranteed-upgrade
-   enchantment modes (including Garden and Signet). Check the same materials,
-   chances, slots and result validation as the classic renderer.
+   enchantment modes (including Garden and Signet). Close the native NPC
+   introduction and confirm the independent window opens without a blank
+   dialog. Check equipment on the left, its options on the right, two
+   identical equipment copies, switching targets, no mutation before Apply,
+   and the same costs/chances/slots as the classic renderer. Test clicking
+   another application while the game stays visible and returning after
+   minimizing/restoring.
 7. Test a classic client without the new DLL, official enchant/Lapine
    windows, cancellation, reload, logout, warp, death, double click, slow or
    incomplete records, scroll, drag, small game window, Alt-Tab, simultaneous
@@ -103,5 +122,5 @@ display limit only, not a change to the actual rules.
 Portable test:
 `gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-function tests/equipment_protocol_test.c -o equipment_test && ./equipment_test`.
 This validates record parsing, ignored legacy probes, split frames, invalid
-steps, icon associations and native action packet layout. It does not prove
+steps, icon associations, grouped equipment/choice isolation and native action packet layout. It does not prove
 Windows hook behavior or a full map-server build.

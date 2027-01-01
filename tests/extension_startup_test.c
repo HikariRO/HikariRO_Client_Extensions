@@ -279,6 +279,70 @@ int main(void) {
         if(n!=6||memcmp(choose,expected_close,6))return fail("inline result close packet");
         step_start=GetTickCount();do {pump();Sleep(25);}while(IsWindowVisible(equipment_)&&GetTickCount()-step_start<3000);
         if(IsWindowVisible(equipment_))return fail("inline result did not close");
+        /* Grouped enchantments: the left equipment and right result
+           are local selections; only Apply sends the original ordinal. */
+        const char* grouped_page[]={
+            "HROEQUIP|B|4|1234|1;",
+            "HROEQUIP|K|4;",
+            "HROEQUIP|L|4|0|4048524F4551343A424547494E;",
+            "HROEQUIP|L|4|0|4048524F4551343A524F573A323A3238;",
+            "HROEQUIP|L|4|450172|506F776572205369676E6574206F662053746172;",
+            "HROEQUIP|L|4|0|436F73743A2031207820467261676D656E74;",
+            "HROEQUIP|L|4|0|4048524F4551343A454E44524F57;",
+            "HROEQUIP|I|4|2|310001;",
+            "HROEQUIP|L|4|0|4048524F4551343A524F573A333A3238;",
+            "HROEQUIP|L|4|450172|506F776572205369676E6574206F662053746172;",
+            "HROEQUIP|L|4|0|436F73743A2032207820467261676D656E74;",
+            "HROEQUIP|L|4|0|4048524F4551343A454E44524F57;",
+            "HROEQUIP|I|4|3|310002;",
+            "HROEQUIP|L|4|0|4048524F4551343A524F573A343A3239;",
+            "HROEQUIP|L|4|450172|506F776572205369676E6574206F662053746172;",
+            "HROEQUIP|L|4|0|436F73743A2033207820467261676D656E74;",
+            "HROEQUIP|L|4|0|4048524F4551343A454E44524F57;",
+            "HROEQUIP|I|4|4|310003;",
+            "HROEQUIP|L|4|0|4048524F4551343A454E44;",
+            "HROEQUIP|A|4|1|1|4;",
+            "HROEQUIP|R|4|1|1|43616E63656C;",
+            "HROEQUIP|R|4|1|2|4170706C7920746F204D6574746C65;",
+            "HROEQUIP|R|4|1|3|4170706C7920746F205370656C6C;",
+            "HROEQUIP|R|4|1|4|4170706C7920746F205370656564;",
+            "HROEQUIP|E|4|1;",
+        };
+        for(unsigned i=0;i<sizeof(grouped_page)/sizeof(grouped_page[0]);++i)
+            if(!filtered(sender,receiver,grouped_page[i]))return fail("grouped enchant stream");
+        step_start=GetTickCount();
+        do {pump();Sleep(25);GetClientRect(equipment_,&client);}while((!IsWindowVisible(equipment_)||client.bottom<390)&&GetTickCount()-step_start<3000);
+        if(!IsWindowVisible(equipment_)||client.bottom<390)return fail("grouped enchant window");
+        if(GetWindow(equipment_,GW_OWNER)!=owner_||(GetWindowLongPtrA(equipment_,GWL_EXSTYLE)&WS_EX_TOPMOST))
+            return fail("equipment window ownership or topmost");
+        UpdateWindow(equipment_);
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-60,client.bottom-22));
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(30,75));
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-80,107));
+        // Switching equipment must clear the prior result selection.
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(30,107));
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-60,client.bottom-22));
+        step_start=GetTickCount();do {pump();Sleep(25);}while(GetTickCount()-step_start<150);
+        queued=0;if(ioctlsocket(sender,FIONREAD,&queued)||queued)return fail("grouped selection sent traffic");
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-80,75));
+        HWND other=CreateWindowExA(0,"STATIC","Other application fixture",WS_OVERLAPPEDWINDOW|WS_VISIBLE,
+            720,40,200,180,NULL,NULL,GetModuleHandleA(NULL),NULL);
+        if(!other)return fail("other window fixture");
+        SetForegroundWindow(other);
+        step_start=GetTickCount();do {pump();Sleep(25);}while(GetTickCount()-step_start<400);
+        if(GetForegroundWindow()==other&&!IsWindowVisible(equipment_))return fail("equipment hidden on loss of focus");
+        DestroyWindow(other);
+        SetForegroundWindow(owner_);
+        UpdateWindow(equipment_);
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-60,client.bottom-22));
+        if(!wait_bytes(sender,7))return fail("grouped Apply response");
+        n=recv(sender,(char*)choose,sizeof(choose),0);
+        const unsigned char expected_grouped[]={0xb8,0,0xd2,4,0,0,4};
+        if(n!=7||memcmp(choose,expected_grouped,7))return fail("grouped exact ordinal");
+        if(!filtered(sender,receiver,"HROEQUIP|X|4;"))return fail("grouped session end");
+        step_start=GetTickCount();do {pump();Sleep(25);}while(IsWindowVisible(equipment_)&&GetTickCount()-step_start<3000);
+        if(IsWindowVisible(equipment_))return fail("grouped session still visible");
+        puts("PASS: grouped Enchant window uses distinct equipment and result selections, exact ordinal, and non-topmost ownership.");
         /* Ordinary visual menus retain native titlebar cancellation;
            there is no footer Cancel button anymore. */
         const char* reopen[]={"HROEQUIP|B|3|1234|2;","HROEQUIP|A|3|1|1|2;",

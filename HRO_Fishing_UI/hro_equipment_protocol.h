@@ -16,11 +16,11 @@
 enum HroEqAction { HRO_EQ_MENU=1, HRO_EQ_NEXT=2, HRO_EQ_CLOSE=3 };
 typedef struct HroEqRow { uint32_t item; char text[HRO_EQ_LABEL]; int received; } HroEqRow;
 typedef struct HroEqLine { uint32_t item; char text[HRO_EQ_TEXT]; } HroEqLine;
-#define HRO_EQ_PREVIEW_ROWS 8
-typedef struct HroEqRowPreview { uint32_t ordinal,count; HroEqLine lines[HRO_EQ_MAX_LINES]; } HroEqRowPreview;
+#define HRO_EQ_PREVIEW_ROWS 32
+typedef struct HroEqRowPreview { uint32_t ordinal,count,gear; HroEqLine lines[HRO_EQ_MAX_LINES]; } HroEqRowPreview;
 typedef struct HroEqView {
 	uint32_t serial,npc,kind,step,type,count,line_count;
-	int inline_ready,rows_ready;
+	int inline_ready,rows_ready,grouped;
 	uint32_t preview_count;
 	HroEqRowPreview previews[HRO_EQ_PREVIEW_ROWS];
 	HroEqRow rows[HRO_EQ_MAX_ROWS];
@@ -60,47 +60,51 @@ static int hro_eq_begin_fields(const char* p,uint32_t* serial,uint32_t* npc,uint
 }
 /* New per-row metadata is transported via existing L/T packets.
  * It remains separate from the shared YAML preview and is fail-closed. */
+static const HroEqRowPreview* hro_eq_find_preview(const HroEqView* v,uint32_t ordinal) {
+	if(v->rows_ready)
+		for(uint32_t i=0;i<v->preview_count;++i)
+			if(v->previews[i].ordinal==ordinal)return &v->previews[i];
+	return NULL;
+}
 static const HroEqLine* hro_eq_preview_lines(const HroEqView* v,uint32_t ordinal,uint32_t* count) {
 	*count=0;
-	if(v->rows_ready) {
-		for(uint32_t i=0;i<v->preview_count;++i) {
-			if(v->previews[i].ordinal==ordinal) {
-				*count=v->previews[i].count;
-				return v->previews[i].lines;
-			}
-		}
-	}
+	const HroEqRowPreview* row=hro_eq_find_preview(v,ordinal);
+	if(row){*count=row->count;return row->lines;}
 	if(v->inline_ready){*count=v->line_count;return v->lines;}
 	return NULL;
 }
 static void hro_eq_clear_previews(HroEqProtocol* state) {
-	state->work.rows_ready=0;state->work.preview_count=0;state->row_phase=0;
+	state->work.rows_ready=0;state->work.grouped=0;state->work.preview_count=0;state->row_phase=0;
 }
 static int hro_eq_row_record(HroEqProtocol* state,char type,uint32_t item,const char* text) {
 	HroEqView* v=&state->work;
-	if(type=='L'&&!item&&!strcmp(text,"@HROEQ3:BEGIN")) {
+	if(type=='L'&&!item&&(!strcmp(text,"@HROEQ3:BEGIN")||!strcmp(text,"@HROEQ4:BEGIN"))) {
+		v->grouped=!strcmp(text,"@HROEQ4:BEGIN");
 		state->row_phase=(!state->row_phase&&!state->preview_phase&&!v->line_count&&!state->building)?1:-1;
 		v->rows_ready=0;v->inline_ready=0;v->preview_count=0;return 1;
 	}
 	if(!state->row_phase) return 0;
 	if(state->row_phase<0)return 1;
-	if(type=='L'&&!item&&!strncmp(text,"@HROEQ3:ROW:",12)) {
-		const char* p=text+12;uint32_t ordinal;
+	if(type=='L'&&!item&&!strncmp(text,v->grouped?"@HROEQ4:ROW:":"@HROEQ3:ROW:",12)) {
+		const char* p=text+12;uint32_t ordinal,gear=0;
 		if(state->row_phase!=1||v->preview_count>=HRO_EQ_PREVIEW_ROWS||
-			!hro_daily_number(&p,&ordinal,0)||!ordinal||ordinal>HRO_EQ_MAX_ROWS)goto invalid;
+			!hro_daily_number(&p,&ordinal,v->grouped?':':0)||!ordinal||ordinal>HRO_EQ_MAX_ROWS||
+			(v->grouped&&(!hro_daily_number(&p,&gear,0)||!gear)))goto invalid;
 		for(uint32_t i=0;i<v->preview_count;++i)if(v->previews[i].ordinal==ordinal)goto invalid;
 		HroEqRowPreview* row=&v->previews[v->preview_count++];
-		row->ordinal=ordinal;row->count=0;state->row_phase=2;return 1;
+		row->ordinal=ordinal;row->gear=gear;row->count=0;state->row_phase=2;return 1;
 	}
-	if(type=='L'&&!item&&!strcmp(text,"@HROEQ3:ENDROW")) {
+	if(type=='L'&&!item&&!strcmp(text,v->grouped?"@HROEQ4:ENDROW":"@HROEQ3:ENDROW")) {
 		if(state->row_phase!=2||!v->previews[v->preview_count-1].count)goto invalid;
+		if(v->grouped&&(!v->previews[v->preview_count-1].lines[0].item||
+			!v->previews[v->preview_count-1].lines[0].text[0]))goto invalid;
 		state->row_phase=1;return 1;
 	}
-	if(type=='L'&&!item&&!strcmp(text,"@HROEQ3:END")) {
+	if(type=='L'&&!item&&!strcmp(text,v->grouped?"@HROEQ4:END":"@HROEQ3:END")) {
 		if(state->row_phase!=1||!v->preview_count)goto invalid;
 		v->rows_ready=1;state->row_phase=3;return 1;
 	}
-	if(state->row_phase!=2)goto invalid;
+	if(state->row_phase!=2||(type=='L'&&!item&&!strncmp(text,"@HROEQ",6)))goto invalid;
 	{
 		HroEqRowPreview* row=&v->previews[v->preview_count-1];
 		if(type=='L') {

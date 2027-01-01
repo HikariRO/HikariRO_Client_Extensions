@@ -178,8 +178,74 @@ static void row_preview_test(void) {
 	memset(&state,0,sizeof(state));published=new_sessions=0;
 	puts("Equipment per-row previews: independent costs/results, ordinals and invalid metadata passed.");
 }
+static void emit_text(HroEqWire* wire,const char* prefix,const char* text) {
+	char record[HRO_EQ_MAX_PACKET];
+	size_t n=strlen(prefix);strcpy(record,prefix);
+	while(*text) {sprintf(record+n,"%02X",(unsigned char)*text++);n+=2;}
+	emit(wire,record);
+}
+static void grouped_preview_test(void) {
+	HroEqWire wire={0};HroEqPresentation layout;unsigned char packet[7];
+	memset(&state,0,sizeof(state));published=new_sessions=0;
+	emit(&wire,"B|30|1234|1");
+	emit_text(&wire,"L|30|0|","@HROEQ4:BEGIN");
+	/* Identical item name/ID, distinct inventory indices. Two results
+	 * for the first copy and one for the second must not be conflated. */
+	for(int i=0;i<3;++i) {
+		char row[40],prefix[40],cost[40];
+		sprintf(row,"@HROEQ4:ROW:%d:%d",i+2,i<2?28:29);
+		emit_text(&wire,"L|30|0|",row);
+		emit_text(&wire,"L|30|450172|","Power Signet of Star");
+		sprintf(cost,"Cost: %d x Meteorite Fragment",i+1);
+		emit_text(&wire,"L|30|0|",cost);
+		emit_text(&wire,"L|30|0|","@HROEQ4:ENDROW");
+		sprintf(prefix,"I|30|%d|%d",i+2,310001+i);
+		emit(&wire,prefix);
+	}
+	emit_text(&wire,"L|30|0|","@HROEQ4:END");
+	emit(&wire,"A|30|1|1|5");
+	emit_text(&wire,"R|30|1|1|","Cancel");
+	emit_text(&wire,"R|30|1|2|","Apply to Mettle");
+	emit_text(&wire,"R|30|1|3|","Apply to Spell");
+	emit_text(&wire,"R|30|1|4|","Apply to Speed");
+	emit_text(&wire,"R|30|1|5|","Next page");
+	emit(&wire,"E|30|1");
+	assert(published==1&&state.work.grouped&&state.work.rows_ready);
+	hro_eq_present(&state.work,&layout);
+	assert(layout.grouped&&layout.direct&&layout.count==3);
+	assert(hro_eq_group_equipment(&state.work,&layout,0)->item==450172);
+	assert(hro_eq_group_equipment(&state.work,&layout,1)->item==450172);
+	uint32_t choices[HRO_EQ_PREVIEW_ROWS];
+	assert(hro_eq_group_choices(&state.work,&layout,0,choices)==2&&choices[0]==2&&choices[1]==3);
+	assert(hro_eq_group_choices(&state.work,&layout,1,choices)==1&&choices[0]==4);
+	assert(!hro_eq_primary_choice(&state.work,&layout,0));
+	assert(!hro_eq_group_choice(&state.work,&layout,0,-1));
+	assert(!hro_eq_group_choice(&state.work,&layout,1,1));
+	assert(hro_eq_reply(&state.work,hro_eq_group_choice(&state.work,&layout,0,1),packet)==7&&packet[6]==3);
+	assert(hro_eq_reply(&state.work,hro_eq_group_choice(&state.work,&layout,1,0),packet)==7&&packet[6]==4);
+	assert(hro_eq_navigation_choice(&state.work,&layout,2)==5);
+	assert(!hro_eq_group_choice(&state.work,&layout,2,0));
+	uint32_t n=0;const HroEqLine* lines=hro_eq_preview_lines(&state.work,3,&n);
+	assert(n==2&&!strcmp(lines[1].text,"Cost: 2 x Meteorite Fragment"));
+	/* Inconsistent identity, missing metadata and incomplete grouped pages
+	 * fail closed rather than accidentally submitting a group ordinal. */
+	state.work.previews[1].lines[0].item=999;
+	hro_eq_present(&state.work,&layout);
+	assert(layout.grouped&&!layout.count&&!hro_eq_group_choice(&state.work,&layout,0,0));
+	state.work.previews[1].lines[0].item=450172;
+	state.work.previews[1].ordinal=20;
+	hro_eq_present(&state.work,&layout);
+	assert(layout.grouped&&!layout.count);
+	hro_eq_after_reply(&state);
+	assert(!state.work.grouped&&!state.work.rows_ready);
+	emit_text(&wire,"L|30|0|","@HROEQ4:BEGIN");
+	emit_text(&wire,"L|30|0|","@HROEQ4:ROW:2:0");
+	assert(state.work.grouped&&!state.work.rows_ready&&state.row_phase<0);
+	memset(&state,0,sizeof(state));published=new_sessions=0;
+	puts("Equipment grouped preview: separate copies, selected result ordinals, exact cost, navigation and fail-closed metadata passed.");
+}
 int main(void) {
-	presentation_test();inline_preview_test();row_preview_test();
+	presentation_test();inline_preview_test();row_preview_test();grouped_preview_test();
 	HroEqWire wire={0};unsigned char raw[96];
 	/* Old login probes and incomplete/malformed begin records must do nothing. */
 	emit(&wire,"H|12345678|474D2049636869676F");
