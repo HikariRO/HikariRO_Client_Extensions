@@ -2,7 +2,7 @@
 
 Paired test branches: emulator `hro_endgame_equipment_qol`, extensions
 `hro_equipment_enhancement_ui`. The client extension resource version is
-27.3.1.0. The installed 20250604 client and its existing itemInfo / GRFs
+27.3.2.0. The installed 20250604 client and its existing itemInfo / GRFs
 provide item icons. No EXE, GRF, Lua/LUB or item DB changes are required.
 
 ## Architecture
@@ -44,7 +44,12 @@ cannot safely be removed may remain visible in game chat rather than damage
 unrelated traffic. The window does not infer a player's entitlement.
 
 The current implementation uses an independent owned Win32 window with a
-scrollable equipment/choice view and details pane. It uses existing local
+compact scrollable equipment/choice view and details pane. Literal iconless
+Cancel rows are hidden; the footer Cancel and titlebar X use native menu
+cancellation. A binary Confirm/Cancel or Apply/Cancel menu is presented as
+one direct confirmation button, keeping the server-provided ordinal. All
+other choices (including page navigation) keep their original ordinals.
+Result panels use a smaller size and details use wrapped-text heights. It uses existing local
 icons and readable fallbacks, not the native client enchant/Lapine LUA. The
 read-only YAML Lapine preview shows current options and configured ranges
 from the actual group; entries beyond the first 24 distinct possibilities

@@ -4,20 +4,24 @@
 /* Independent HikariRO window: no game EXE addresses or proprietary window
  * reconstruction. Existing installed item icons are read through the shared
  * GRF/itemInfo resolver. All drawing and bitmap ownership stay on the HUD thread. */
-#define EQ_W 678
-#define EQ_H 444
+#include "hro_equipment_presentation.h"
+#define EQ_W 560
+#define EQ_H 370
 #define EQ_CACHE 48
-#define EQ_ROW 34
-#define EQ_LINE 44
+#define EQ_ROW 32
+#define EQ_HEADER 32
+#define EQ_FOOTER 42
 typedef struct EquipIcon {uint32_t id;HBITMAP image;int attempted;} EquipIcon;
 static EquipIcon equip_icons_[EQ_CACHE];
 static unsigned int equip_icon_next_;
 static HWND equip_window_;
 static HroEqView equip_view_;
+static HroEqPresentation equip_layout_;
 static unsigned long equip_seen_generation_;
 static int equip_ui_pending_,equip_ui_failed_,equip_selected_=-1,equip_row_scroll_,equip_line_scroll_;
 static uint32_t equip_ui_serial_,equip_ui_step_;
-static RECT equip_rows_rect_,equip_lines_rect_,equip_primary_rect_,equip_cancel_rect_;
+static RECT equip_rows_rect_,equip_lines_rect_,equip_primary_rect_,equip_cancel_rect_,equip_close_rect_;
+static int equip_line_scroll_max_,equip_was_active_;
 static int equip_drag_;static POINT equip_drag_start_,equip_drag_origin_;
 static int equip_move_x_,equip_move_y_,equip_positioned_;
 
@@ -77,72 +81,138 @@ static void equip_button(HDC dc,RECT r,const char* title,int enabled,int primary
 }
 static int equip_max_scroll(int count,int page) {return count>page?count-page:0;}
 static int equip_page(RECT r,int size){int n=(r.bottom-r.top)/size;return n>0?n:1;}
+static int equip_can_close(void) {
+	return equip_ui_failed_||(!equip_ui_pending_&&
+		(equip_view_.type==HRO_EQ_MENU||equip_view_.type==HRO_EQ_CLOSE));
+}
+static void equip_request_close(void) {
+	if(equip_ui_failed_) equip_hide_failed();
+	else if(equip_can_close())
+		equip_submit(equip_view_.serial,equip_view_.step,equip_view_.type==HRO_EQ_MENU?255:0);
+}
+static int equip_detail_height(HDC dc,int width,const HroEqLine* line,const char* plain) {
+	if(!plain[0]&&!line->item) return 8;
+	RECT measure={0,0,width-(line->item?40:12),0};
+	if(measure.right<20)measure.right=20;
+	DrawTextA(dc,plain,-1,&measure,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);
+	int h=measure.bottom+8;
+	if(line->item&&h<32)h=32;
+	if(h<22)h=22;
+	return h;
+}
+static void equip_scroll_thumb(HDC dc,RECT pane,int offset,int total,int visible) {
+	if(total<=visible||visible<=0)return;
+	RECT track={pane.right-7,pane.top+2,pane.right-2,pane.bottom-2};
+	equip_fill(dc,track,RGB(227,235,238));
+	int span=track.bottom-track.top;
+	int h=span*visible/total;if(h<16)h=16;if(h>span)h=span;
+	int y=track.top+(span-h)*offset/(total-visible);
+	RECT thumb={track.left,y,track.right,y+h};
+	equip_fill(dc,thumb,RGB(143,171,183));
+}
 static void equip_draw(HDC dc,RECT r) {
-	RECT header={0,0,r.right,42},footer={0,r.bottom-44,r.right,r.bottom};
+	RECT header={0,0,r.right,EQ_HEADER},footer={0,r.bottom-EQ_FOOTER,r.right,r.bottom};
 	equip_fill(dc,r,RGB(237,242,244));equip_border(dc,r,RGB(94,117,129));
 	equip_fill(dc,header,RGB(36,74,96));
 	HFONT old=(HFONT)SelectObject(dc,(HFONT)GetStockObject(DEFAULT_GUI_FONT));
-	RECT title={13,4,r.right-13,25};
-	equip_text(dc,title,equip_view_.kind==2?"HikariRO  /  Lapine":"HikariRO  /  Enchant",
+	RECT title={13,0,r.right-48,EQ_HEADER};
+	equip_text(dc,title,equip_view_.kind==2?"HikariRO / Lapine":"HikariRO / Enchant",
 		RGB(255,255,255),DT_LEFT|DT_SINGLELINE|DT_VCENTER);
-	title.top=23;title.bottom=41;
-	equip_text(dc,title,"Equipment Enhancement",RGB(195,216,225),DT_LEFT|DT_SINGLELINE);
-	int has_rows=equip_view_.type==HRO_EQ_MENU&&equip_view_.count;
+	SetRect(&equip_close_rect_,r.right-35,3,r.right-4,EQ_HEADER-3);
+	HPEN close_pen=CreatePen(PS_SOLID,1,equip_can_close()?RGB(255,255,255):RGB(119,153,169));
+	if(close_pen) {
+		HPEN old_pen=(HPEN)SelectObject(dc,close_pen);
+		int cx=(equip_close_rect_.left+equip_close_rect_.right)/2,cy=EQ_HEADER/2;
+		MoveToEx(dc,cx-5,cy-5,NULL);LineTo(dc,cx+6,cy+6);
+		MoveToEx(dc,cx-5,cy+5,NULL);LineTo(dc,cx+6,cy-6);
+		SelectObject(dc,old_pen);DeleteObject(close_pen);
+	}
+	int has_rows=equip_layout_.count>0;
 	int split=has_rows?(r.right*46/100):0;
-	RECT lines={has_rows?split+12:12,73,r.right-12,r.bottom-52};
-	RECT rows={12,73,split,r.bottom-52};
+	RECT lines={has_rows?split+10:10,57,r.right-10,r.bottom-EQ_FOOTER-8};
+	RECT rows={10,57,split,r.bottom-EQ_FOOTER-8};
 	equip_rows_rect_=rows;equip_lines_rect_=lines;
-	RECT label={12,48,has_rows?split:r.right-12,70};
+	RECT label={10,EQ_HEADER+3,has_rows?split:r.right-10,55};
 	if(has_rows) {
 		equip_text(dc,label,"AVAILABLE CHOICES",RGB(48,85,104),DT_LEFT|DT_SINGLELINE|DT_VCENTER);
 		equip_fill(dc,rows,RGB(250,252,252));equip_border(dc,rows,RGB(181,199,206));
 		int page=equip_page(rows,EQ_ROW);
-		int max=equip_max_scroll((int)equip_view_.count,page);
+		int max=equip_max_scroll((int)equip_layout_.count,page);
 		if(equip_row_scroll_>max)equip_row_scroll_=max;
 		for(int j=0;j<page;++j) {
-			int i=equip_row_scroll_+j;if(i>=(int)equip_view_.count)break;
-			RECT cell={rows.left+2,rows.top+2+j*EQ_ROW,rows.right-2,rows.top+2+(j+1)*EQ_ROW-2};
+			int i=equip_row_scroll_+j;if(i>=(int)equip_layout_.count)break;
+			const HroEqRow* row=&equip_view_.rows[equip_layout_.ordinal[i]-1];
+			RECT cell={rows.left+2,rows.top+2+j*EQ_ROW,rows.right-(max?9:2),rows.top+2+(j+1)*EQ_ROW-2};
 			if(i==equip_selected_)equip_fill(dc,cell,RGB(195,222,235));
 			else if(j&1)equip_fill(dc,cell,RGB(239,246,248));
 			equip_border(dc,cell,RGB(224,233,237));
 			RECT icon={cell.left+5,cell.top+2,cell.left+31,cell.bottom-2};
-			equip_icon(dc,icon,equip_view_.rows[i].item);
-			RECT text={cell.left+(equip_view_.rows[i].item?35:7),cell.top,cell.right-4,cell.bottom};
-			char plain[HRO_EQ_LABEL];equip_plain(equip_view_.rows[i].text,plain,sizeof(plain));
+			equip_icon(dc,icon,row->item);
+			RECT text={cell.left+(row->item?35:7),cell.top,cell.right-4,cell.bottom};
+			char plain[HRO_EQ_LABEL];equip_plain(row->text,plain,sizeof(plain));
 			equip_text(dc,text,plain,RGB(28,48,58),DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
 		}
+		equip_scroll_thumb(dc,rows,equip_row_scroll_,(int)equip_layout_.count,page);
 		label.left=lines.left;label.right=lines.right;
 	}
-	equip_text(dc,label,"DETAILS",RGB(48,85,104),DT_LEFT|DT_SINGLELINE|DT_VCENTER);
+	equip_text(dc,label,equip_layout_.confirm?"CONFIRM OPERATION":equip_view_.type==HRO_EQ_CLOSE?"RESULT":"DETAILS",RGB(48,85,104),DT_LEFT|DT_SINGLELINE|DT_VCENTER);
 	equip_fill(dc,lines,RGB(250,252,252));equip_border(dc,lines,RGB(181,199,206));
-	int line_page=equip_page(lines,EQ_LINE);int line_max=equip_max_scroll((int)equip_view_.line_count,line_page);
-	if(equip_line_scroll_>line_max)equip_line_scroll_=line_max;
-	for(int j=0;j<line_page;++j) {
-		int i=equip_line_scroll_+j;if(i>=(int)equip_view_.line_count)break;
-		HroEqLine* l=&equip_view_.lines[i];
-		RECT cell={lines.left+4,lines.top+4+j*EQ_LINE,lines.right-4,lines.top+4+(j+1)*EQ_LINE-2};
-		RECT icon={cell.left+3,cell.top+2,cell.left+30,cell.top+29};
-		equip_icon(dc,icon,l->item);
-		RECT text={cell.left+(l->item?34:4),cell.top+2,cell.right,cell.bottom};
-		char plain[HRO_EQ_TEXT];equip_plain(l->text,plain,sizeof(plain));
-		equip_text(dc,text,plain,RGB(33,50,59),DT_WORDBREAK|DT_END_ELLIPSIS);
+	/* Use actual wrapped-text heights rather than one oversized fixed row
+	 * per message. Pixel scrolling also handles an unusually long line. */
+	int heights[HRO_EQ_MAX_LINES],total=8;
+	int pane_width=lines.right-lines.left-12;
+	for(uint32_t i=0;i<equip_view_.line_count;++i) {
+		char plain[HRO_EQ_TEXT];equip_plain(equip_view_.lines[i].text,plain,sizeof(plain));
+		heights[i]=equip_detail_height(dc,pane_width,&equip_view_.lines[i],plain);
+		total+=heights[i];
 	}
+	int visible=lines.bottom-lines.top-2;
+	equip_line_scroll_max_=total>visible?total-visible:0;
+	if(equip_line_scroll_>equip_line_scroll_max_)equip_line_scroll_=equip_line_scroll_max_;
+	int y=lines.top+4-equip_line_scroll_,save=SaveDC(dc);
+	if(save) {
+		IntersectClipRect(dc,lines.left+1,lines.top+1,lines.right-8,lines.bottom-1);
+		for(uint32_t i=0;i<equip_view_.line_count;++i) {
+			HroEqLine* line=&equip_view_.lines[i];int h=heights[i];
+			if(y+h>lines.top&&y<lines.bottom) {
+				RECT icon={lines.left+6,y+2,lines.left+33,y+29};
+				equip_icon(dc,icon,line->item);
+				RECT text={lines.left+(line->item?40:8),y+3,lines.right-12,y+h-2};
+				char plain[HRO_EQ_TEXT];equip_plain(line->text,plain,sizeof(plain));
+				equip_text(dc,text,plain,RGB(33,50,59),DT_WORDBREAK);
+			}
+			y+=h;
+		}
+		RestoreDC(dc,save);
+	}
+	equip_scroll_thumb(dc,lines,equip_line_scroll_,total,visible);
 	if(!equip_view_.line_count) {
-		RECT hint={lines.left+10,lines.top+10,lines.right-10,lines.bottom-10};
+		RECT hint={lines.left+8,lines.top+8,lines.right-8,lines.bottom-8};
 		equip_text(dc,hint,has_rows?"Choose an available option.":"Waiting for the server.",
 			RGB(95,115,123),DT_WORDBREAK);
 	}
 	equip_fill(dc,footer,RGB(222,232,236));
-	SetRect(&equip_cancel_rect_,r.right-230,r.bottom-35,r.right-120,r.bottom-9);
-	SetRect(&equip_primary_rect_,r.right-112,r.bottom-35,r.right-12,r.bottom-9);
-	const char* primary=equip_ui_failed_?"Dismiss":equip_view_.type==HRO_EQ_NEXT?"Continue":
-		equip_view_.type==HRO_EQ_CLOSE?"Close":"Select";
-	int enabled=equip_ui_failed_||(!equip_ui_pending_&&(!has_rows||equip_selected_>=0));
-	equip_button(dc,equip_primary_rect_,primary,enabled,1);
-	if(has_rows&&!equip_ui_failed_)equip_button(dc,equip_cancel_rect_,"Cancel",!equip_ui_pending_,0);
-	RECT status={12,r.bottom-40,r.right-240,r.bottom-4};
+	SetRectEmpty(&equip_primary_rect_);SetRectEmpty(&equip_cancel_rect_);
+	int show_primary=equip_ui_failed_||equip_view_.type!=HRO_EQ_MENU||has_rows||equip_layout_.confirm;
+	if(show_primary) {
+		SetRect(&equip_primary_rect_,r.right-110,r.bottom-33,r.right-10,r.bottom-8);
+		const char* primary=equip_ui_failed_?"Dismiss":equip_view_.type==HRO_EQ_NEXT?"Continue":
+			equip_view_.type==HRO_EQ_CLOSE?"OK":equip_layout_.confirm?
+			(equip_view_.kind==2?"Apply":"Confirm"):"Select";
+		int enabled=equip_ui_failed_||(!equip_ui_pending_&&(equip_view_.type!=HRO_EQ_MENU||
+			hro_eq_primary_choice(&equip_view_,&equip_layout_,equip_selected_)));
+		equip_button(dc,equip_primary_rect_,primary,enabled,1);
+	}
+	if(equip_view_.type==HRO_EQ_MENU&&!equip_ui_failed_) {
+		int right=show_primary?r.right-118:r.right-10;
+		SetRect(&equip_cancel_rect_,right-100,r.bottom-33,right,r.bottom-8);
+		equip_button(dc,equip_cancel_rect_,"Cancel",!equip_ui_pending_,0);
+	}
+	int status_right=equip_cancel_rect_.right?equip_cancel_rect_.left-6:
+		show_primary?equip_primary_rect_.left-6:r.right-10;
+	RECT status={10,r.bottom-36,status_right,r.bottom-4};
 	const char* message=equip_ui_failed_?"Request expired. Reopen or relog.":equip_ui_pending_?"Waiting for server...":
-		has_rows?"Scroll to see more choices.":"Server-validated equipment operation.";
+		(equip_line_scroll_max_||equip_max_scroll((int)equip_layout_.count,equip_page(rows,EQ_ROW)))?"Scroll for more.":"";
 	equip_text(dc,status,message,RGB(73,95,106),DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
 	SelectObject(dc,old);
 }
@@ -152,24 +222,31 @@ static LRESULT CALLBACK equip_window_proc(HWND window,UINT msg,WPARAM w,LPARAM l
 	case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
 	case WM_ERASEBKGND:return 1;
 	case WM_LBUTTONDOWN:
-		if(pt.y<42) {
+		if(PtInRect(&equip_close_rect_,pt)) {equip_request_close();return 0;}
+		if(pt.y<EQ_HEADER) {
 			equip_drag_=1;GetCursorPos(&equip_drag_start_);
 			RECT r;GetWindowRect(window,&r);equip_drag_origin_.x=r.left;equip_drag_origin_.y=r.top;
 			SetCapture(window);return 0;
 		}
-		if(!equip_ui_pending_&&!equip_ui_failed_&&equip_view_.type==HRO_EQ_MENU&&PtInRect(&equip_rows_rect_,pt)) {
-			int i=equip_row_scroll_+(pt.y-equip_rows_rect_.top-2)/EQ_ROW;
-			if(i>=0&&i<(int)equip_view_.count){equip_selected_=i;InvalidateRect(window,NULL,FALSE);}
+		if(!equip_ui_pending_&&!equip_ui_failed_&&equip_layout_.count&&PtInRect(&equip_rows_rect_,pt)) {
+			int y=pt.y-equip_rows_rect_.top-2;
+			int i=equip_row_scroll_+y/EQ_ROW;
+			if(y>=0&&y<equip_page(equip_rows_rect_,EQ_ROW)*EQ_ROW&&i<(int)equip_layout_.count){
+				equip_selected_=i;InvalidateRect(window,NULL,FALSE);
+			}
 			return 0;
 		}
 		if(PtInRect(&equip_primary_rect_,pt)) {
 			if(equip_ui_failed_)equip_hide_failed();
-			else if(!equip_ui_pending_&&(equip_view_.type!=HRO_EQ_MENU||equip_selected_>=0))
-				equip_submit(equip_view_.serial,equip_view_.step,equip_view_.type==HRO_EQ_MENU?(uint32_t)equip_selected_+1:0);
+			else if(!equip_ui_pending_) {
+				uint32_t choice=hro_eq_primary_choice(&equip_view_,&equip_layout_,equip_selected_);
+				if(equip_view_.type!=HRO_EQ_MENU||choice)
+					equip_submit(equip_view_.serial,equip_view_.step,choice);
+			}
 			return 0;
 		}
 		if(!equip_ui_pending_&&!equip_ui_failed_&&equip_view_.type==HRO_EQ_MENU&&PtInRect(&equip_cancel_rect_,pt)) {
-			equip_submit(equip_view_.serial,equip_view_.step,255);return 0;
+			equip_request_close();return 0;
 		}
 		return 0;
 	case WM_MOUSEMOVE:
@@ -188,19 +265,18 @@ static LRESULT CALLBACK equip_window_proc(HWND window,UINT msg,WPARAM w,LPARAM l
 	case WM_MOUSEWHEEL:{
 		POINT cursor=pt;ScreenToClient(window,&cursor);
 		int delta=(short)HIWORD(w)>0?-1:1;
-		if(equip_view_.type==HRO_EQ_MENU&&PtInRect(&equip_rows_rect_,cursor)) {
-			int max=equip_max_scroll((int)equip_view_.count,equip_page(equip_rows_rect_,EQ_ROW));
+		if(equip_layout_.count&&PtInRect(&equip_rows_rect_,cursor)) {
+			int max=equip_max_scroll((int)equip_layout_.count,equip_page(equip_rows_rect_,EQ_ROW));
 			equip_row_scroll_+=delta;if(equip_row_scroll_<0)equip_row_scroll_=0;if(equip_row_scroll_>max)equip_row_scroll_=max;
 		}else {
-			int max=equip_max_scroll((int)equip_view_.line_count,equip_page(equip_lines_rect_,EQ_LINE));
-			equip_line_scroll_+=delta;if(equip_line_scroll_<0)equip_line_scroll_=0;if(equip_line_scroll_>max)equip_line_scroll_=max;
+			equip_line_scroll_+=delta*38;
+			if(equip_line_scroll_<0)equip_line_scroll_=0;
+			if(equip_line_scroll_>equip_line_scroll_max_)equip_line_scroll_=equip_line_scroll_max_;
 		}
 		InvalidateRect(window,NULL,FALSE);return 0;
 	}
 	case WM_CLOSE:
-		if(equip_ui_failed_)equip_hide_failed();
-		else if(!equip_ui_pending_&&equip_view_.type==HRO_EQ_MENU)equip_submit(equip_view_.serial,equip_view_.step,255);
-		else if(!equip_ui_pending_&&equip_view_.type==HRO_EQ_CLOSE)equip_submit(equip_view_.serial,equip_view_.step,0);
+		equip_request_close();
 		return 0;
 	case WM_PAINT:{
 		PAINTSTRUCT ps;HDC dc=BeginPaint(window,&ps);RECT r;GetClientRect(window,&r);
@@ -227,18 +303,29 @@ static void equip_update_window(void) {
 	if(!equip_window_)return;
 	unsigned long prev=equip_seen_generation_;
 	int active=equip_snapshot(&equip_view_,&equip_seen_generation_,&equip_ui_pending_,&equip_ui_failed_);
-	if(equip_view_.serial!=equip_ui_serial_||equip_view_.step!=equip_ui_step_) {
+	if(active&&(!equip_was_active_||equip_view_.serial!=equip_ui_serial_||equip_view_.step!=equip_ui_step_||
+		(prev!=equip_seen_generation_&&!equip_ui_pending_&&!equip_ui_failed_))) {
 		equip_ui_serial_=equip_view_.serial;equip_ui_step_=equip_view_.step;
-		equip_selected_=-1;equip_row_scroll_=equip_line_scroll_=0;
+		hro_eq_present(&equip_view_,&equip_layout_);
+		equip_selected_=-1;equip_row_scroll_=equip_line_scroll_=equip_line_scroll_max_=0;
 	}
+	equip_was_active_=active;
 	HWND fg=GetForegroundWindow();
 	if(!active||!IsWindowVisible(game_)||IsIconic(game_)||!fg||
 		(fg!=game_&&GetAncestor(fg,GA_ROOTOWNER)!=game_)) {
 		if(IsWindowVisible(equip_window_))ShowWindow(equip_window_,SW_HIDE);return;
 	}
 	RECT r;POINT origin={0,0};GetClientRect(game_,&r);ClientToScreen(game_,&origin);
-	int width=r.right<EQ_W?r.right:EQ_W,height=r.bottom<EQ_H?r.bottom:EQ_H;
-	if(width<300||height<240){ShowWindow(equip_window_,SW_HIDE);return;}
+	int target_width=EQ_W,target_height=EQ_H;
+	/* Small acknowledgement/error panels should not occupy half the game.
+	 * Long result text retains the full scrollable body. */
+	if(equip_view_.type==HRO_EQ_CLOSE&&equip_view_.line_count<=3) {
+		target_width=440;target_height=190;
+	} else if(equip_layout_.count&&equip_layout_.count<=3&&equip_view_.line_count<=4) {
+		target_height=285;
+	}
+	int width=r.right<target_width?r.right:target_width,height=r.bottom<target_height?r.bottom:target_height;
+	if(width<300||height<170){ShowWindow(equip_window_,SW_HIDE);return;}
 	int x=equip_positioned_?equip_move_x_:(r.right-width)/2;
 	int y=equip_positioned_?equip_move_y_:(r.bottom-height)/2;
 	if(x<0)x=0;if(y<0)y=0;if(x>r.right-width)x=r.right-width;if(y>r.bottom-height)y=r.bottom-height;

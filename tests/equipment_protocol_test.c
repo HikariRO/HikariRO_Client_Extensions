@@ -1,6 +1,6 @@
 #include <assert.h>
 #include <stdio.h>
-#include "../HRO_Fishing_UI/hro_equipment_protocol.h"
+#include "../HRO_Fishing_UI/hro_equipment_presentation.h"
 
 static HroEqProtocol state;
 static int published,new_sessions;
@@ -22,7 +22,45 @@ static void emit(HroEqWire* wire,const char* text) {
 	/* Every byte fragmented, including header and record prefix. */
 	for(size_t i=0;i<n;++i) hro_eq_wire_feed(wire,bytes+i,1,record,NULL);
 }
+static void presentation_test(void) {
+	static HroEqView view;
+	HroEqPresentation layout;
+	unsigned char packet[7];
+	view.serial=1;view.npc=1234;view.step=1;view.type=HRO_EQ_MENU;view.count=4;
+	strcpy(view.rows[0].text,"Cancel");strcpy(view.rows[1].text,"Nebula Suit");
+	view.rows[1].item=450172;strcpy(view.rows[2].text,"Next page");
+	strcpy(view.rows[3].text,"Cancel");view.rows[3].item=123;
+	hro_eq_present(&view,&layout);
+	assert(layout.count==3&&!layout.confirm&&layout.ordinal[0]==2&&layout.ordinal[1]==3&&layout.ordinal[2]==4);
+	assert(hro_eq_primary_choice(&view,&layout,-1)==0);
+	assert(hro_eq_primary_choice(&view,&layout,0)==2);
+	assert(hro_eq_primary_choice(&view,&layout,1)==3);
+	assert(hro_eq_primary_choice(&view,&layout,2)==4);
+	assert(hro_eq_reply(&view,hro_eq_primary_choice(&view,&layout,0),packet)==7&&packet[6]==2);
+	assert(hro_eq_reply(&view,255,packet)==7&&packet[6]==255);
+	/* Remove the duplicate command at the end as well; preserve a real
+	 * Back action and use original ordinals regardless of row ordering. */
+	strcpy(view.rows[0].text,"Back");strcpy(view.rows[3].text,"Cancel");view.rows[3].item=0;
+	hro_eq_present(&view,&layout);assert(layout.count==3&&layout.ordinal[0]==1&&layout.ordinal[2]==3);
+	memset(view.rows,0,sizeof(view.rows));view.count=2;
+	strcpy(view.rows[0].text,"Confirm");strcpy(view.rows[1].text,"Cancel");
+	hro_eq_present(&view,&layout);assert(!layout.count&&layout.confirm==1);
+	assert(hro_eq_primary_choice(&view,&layout,-1)==1);
+	strcpy(view.rows[0].text,"Cancel");strcpy(view.rows[1].text,"Apply");
+	hro_eq_present(&view,&layout);assert(!layout.count&&layout.confirm==2);
+	assert(hro_eq_reply(&view,hro_eq_primary_choice(&view,&layout,-1),packet)==7&&packet[6]==2);
+	/* A single ordinary choice is never auto-confirmed. */
+	strcpy(view.rows[1].text,"Nebula Suit");view.rows[1].item=450172;
+	hro_eq_present(&view,&layout);assert(layout.count==1&&!layout.confirm);
+	assert(hro_eq_primary_choice(&view,&layout,-1)==0);
+	view.count=1;hro_eq_present(&view,&layout);
+	assert(!layout.count&&!layout.confirm&&!hro_eq_primary_choice(&view,&layout,0));
+	view.type=HRO_EQ_CLOSE;view.count=0;hro_eq_present(&view,&layout);
+	assert(!layout.count&&!layout.confirm&&hro_eq_reply(&view,0,packet)==6&&packet[0]==0x46);
+	puts("Equipment presentation: hidden cancel commands, original ordinals, direct confirm and close passed.");
+}
 int main(void) {
+	presentation_test();
 	HroEqWire wire={0};unsigned char raw[96];
 	/* Old login probes and incomplete/malformed begin records must do nothing. */
 	emit(&wire,"H|12345678|474D2049636869676F");

@@ -174,16 +174,78 @@ int main(void) {
         return fail("unsolicited equipment action traffic");
     if(IsWindowVisible(equipment_)) {
         RECT client;GetClientRect(equipment_,&client);UpdateWindow(equipment_);
-        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(30,123));
+        /* Cancel is ordinal 1 but isn't shown; the first visible row must
+           send ordinal 2 (Nebula), not the displayed row number. */
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(30,75));
         SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-60,client.bottom-22));
         if(!wait_bytes(sender,7)) return fail("equipment graphical selection");
         unsigned char choose[16];
         n=recv(sender,(char*)choose,sizeof(choose),0);
         const unsigned char expected_choose[]={0xb8,0,0xd2,4,0,0,2};
-        if(n!=7||memcmp(choose,expected_choose,7))return fail("equipment native menu response");
-        puts("PASS: actual equipment window clicked a choice and emitted the exact NPC select response.");
+        if(n!=7||memcmp(choose,expected_choose,7))return fail("equipment hidden-row ordinal");
+        /* Direct confirmation: click only the footer; no Confirm row
+           selection is necessary and no traffic is sent before that click. */
+        const char* confirm[]={
+            "HROEQUIP|L|1|0|436865636B20636F7374;",
+            "HROEQUIP|A|1|2|1|2;",
+            "HROEQUIP|R|1|2|1|436F6E6669726D;",
+            "HROEQUIP|R|1|2|2|43616E63656C;",
+            "HROEQUIP|E|1|2;"
+        };
+        for(unsigned i=0;i<sizeof(confirm)/sizeof(confirm[0]);++i)
+            if(!filtered(sender,receiver,confirm[i]))return fail("equipment confirmation stream");
+        DWORD step_start=GetTickCount();
+        do {pump();Sleep(25);GetClientRect(equipment_,&client);}while(client.bottom<300&&GetTickCount()-step_start<3000);
+        if(client.bottom<300)return fail("confirmation screen");
+        queued=0;if(ioctlsocket(sender,FIONREAD,&queued)||queued)return fail("automatic confirmation");
+        GetClientRect(equipment_,&client);UpdateWindow(equipment_);
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-60,client.bottom-22));
+        if(!wait_bytes(sender,7))return fail("direct confirmation response");
+        n=recv(sender,(char*)choose,sizeof(choose),0);
+        const unsigned char expected_confirm[]={0xb8,0,0xd2,4,0,0,1};
+        if(n!=7||memcmp(choose,expected_confirm,7))return fail("confirmation ordinal");
+        const char* result[]={"HROEQUIP|L|1|0|53756363657373;","HROEQUIP|A|1|3|3|0;","HROEQUIP|E|1|3;"};
+        for(unsigned i=0;i<sizeof(result)/sizeof(result[0]);++i)
+            if(!filtered(sender,receiver,result[i]))return fail("equipment result stream");
+        step_start=GetTickCount();
+        do {pump();Sleep(25);GetClientRect(equipment_,&client);}while(client.bottom>200&&GetTickCount()-step_start<3000);
+        if(client.bottom>200)return fail("compact result");
+        UpdateWindow(equipment_);
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-18,15));
+        if(!wait_bytes(sender,6))return fail("result titlebar close");
+        n=recv(sender,(char*)choose,sizeof(choose),0);
+        const unsigned char expected_close[]={0x46,1,0xd2,4,0,0};
+        if(n!=6||memcmp(choose,expected_close,6))return fail("result close packet");
+        step_start=GetTickCount();
+        do {pump();Sleep(25);}while(IsWindowVisible(equipment_)&&GetTickCount()-step_start<3000);
+        if(IsWindowVisible(equipment_))return fail("result did not close");
+        /* Reopen and cancel through the titlebar, then reopen once more
+           through the footer; both use the established native cancel. */
+        for(int pass=0;pass<2;++pass) {
+            const char* begin=pass?"HROEQUIP|B|3|1234|2;":"HROEQUIP|B|2|1234|2;";
+            const char* action=pass?"HROEQUIP|A|3|1|1|2;":"HROEQUIP|A|2|1|1|2;";
+            const char* row1=pass?"HROEQUIP|R|3|1|1|43616E63656C;":"HROEQUIP|R|2|1|1|43616E63656C;";
+            const char* row2=pass?"HROEQUIP|R|3|1|2|4E6562756C61;":"HROEQUIP|R|2|1|2|4E6562756C61;";
+            const char* end=pass?"HROEQUIP|E|3|1;":"HROEQUIP|E|2|1;";
+            if(!filtered(sender,receiver,begin)||!filtered(sender,receiver,action)||
+               !filtered(sender,receiver,row1)||!filtered(sender,receiver,row2)||!filtered(sender,receiver,end))
+                return fail("reopen equipment menu");
+            step_start=GetTickCount();
+            do {pump();Sleep(25);} while(!IsWindowVisible(equipment_)&&GetTickCount()-step_start<3000);
+            if(!IsWindowVisible(equipment_))return fail("reopened equipment window");
+            GetClientRect(equipment_,&client);UpdateWindow(equipment_);
+            SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,pass?
+                MAKELPARAM(client.right-168,client.bottom-22):MAKELPARAM(client.right-18,15));
+            if(!wait_bytes(sender,7))return fail("equipment cancel response");
+            n=recv(sender,(char*)choose,sizeof(choose),0);
+            const unsigned char expected_cancel[]={0xb8,0,0xd2,4,0,0,255};
+            if(n!=7||memcmp(choose,expected_cancel,7))return fail("equipment cancel packet");
+            step_start=GetTickCount();
+            do {pump();Sleep(25);}while(IsWindowVisible(equipment_)&&GetTickCount()-step_start<3000);
+            if(IsWindowVisible(equipment_))return fail("cancel did not close");
+        }
+        puts("PASS: actual equipment window preserves hidden-row ordinals, direct Apply, compact result, X and footer cancellation.");
     } else puts("Equipment GUI click skipped: runner did not grant foreground visibility.");
-    if(!filtered(sender,receiver,"HROEQUIP|X|1;")) return fail("equipment session close record");
     puts("PASS: actual equipment control records, passive login, and ordinary bytes preserved.");
     closesocket(sender); closesocket(receiver); closesocket(listener);
     WSACleanup();
