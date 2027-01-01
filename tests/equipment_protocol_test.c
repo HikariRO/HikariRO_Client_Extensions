@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../HRO_Fishing_UI/hro_equipment_presentation.h"
+#include "../HRO_Fishing_UI/hro_equipment_filter.h"
 
 static HroEqProtocol state;
 static int published,new_sessions;
@@ -244,7 +245,51 @@ static void grouped_preview_test(void) {
 	memset(&state,0,sizeof(state));published=new_sessions=0;
 	puts("Equipment grouped preview: separate copies, selected result ordinals, exact cost, navigation and fail-closed metadata passed.");
 }
+static void filter_record(void* context,const char* text) {
+	assert(!strcmp(text,"R|2|1|7|4170706C79"));
+	++*(int*)context;
+}
+static void filter_test(void) {
+	unsigned char private_frame[HRO_EQ_MAX_PACKET], stream[900], expected[900];
+	const unsigned char normal[]={0x8e,0,20,0,'N','a','m','e',':',' ','H','R','O','E','Q','U','I','P','|',0};
+	const unsigned char tail[]={0x42,0x8e,0x00,0x02,0x00,0x43};
+	size_t plen=frame(private_frame,"R|2|1|7|4170706C79");
+	size_t n=0,e=0;
+	memcpy(stream+n,normal,sizeof(normal));n+=sizeof(normal);
+	memcpy(expected+e,normal,sizeof(normal));e+=sizeof(normal);
+	memcpy(stream+n,private_frame,plen);n+=plen;
+	/* Correct marker but wrong terminator: preserve the entire frame. */
+	memcpy(stream+n,private_frame,plen);stream[n+plen-2]='!';
+	memcpy(expected+e,stream+n,plen);n+=plen;e+=plen;
+	memcpy(stream+n,private_frame,plen);n+=plen;
+	memcpy(stream+n,tail,sizeof(tail));n+=sizeof(tail);
+	memcpy(expected+e,tail,sizeof(tail));e+=sizeof(tail);
+	/* Vary capacity/fragment sizes, including one-byte reads. */
+	for(size_t chunk=1;chunk<=n;++chunk) {
+		HroEqFilter f={0};unsigned char out[900], buf[900];size_t pos=0,used=0;int seen=0;
+		while(pos<n) {
+			size_t k=hro_eq_filter_drain(&f,buf,chunk);
+			if(k){memcpy(out+used,buf,k);used+=k;continue;}
+			k=n-pos<chunk?n-pos:chunk;
+			memcpy(buf,stream+pos,k);pos+=k;
+			k=hro_eq_filter_inplace(&f,buf,k,chunk,filter_record,&seen);
+			memcpy(out+used,buf,k);used+=k;
+		}
+		hro_eq_filter_finish(&f);
+		used+=hro_eq_filter_drain(&f,out+used,sizeof(out)-used);
+		assert(seen==2&&used==e&&!memcmp(out,expected,e));
+	}
+	/* EOF preserves a non-confirmed candidate. */
+	HroEqFilter f={0};unsigned char buf[32];int seen=0;
+	memcpy(buf,private_frame,12);
+	assert(!hro_eq_filter_inplace(&f,buf,12,12,filter_record,&seen));
+	hro_eq_filter_finish(&f);assert(hro_eq_filter_drain(&f,buf,32)==12);
+	assert(!memcmp(buf,private_frame,12)&&!seen);
+	puts("Equipment receive filter: all fragment widths, malformed frames, ordinary chat and EOF passed.");
+}
+
 int main(void) {
+	filter_test();
 	presentation_test();inline_preview_test();row_preview_test();grouped_preview_test();
 	HroEqWire wire={0};unsigned char raw[96];
 	/* Old login probes and incomplete/malformed begin records must do nothing. */

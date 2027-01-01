@@ -779,26 +779,29 @@ static int WSAAPI hooked_closesocket(SOCKET socket) {
 
 static int WSAAPI hooked_recv(SOCKET s, char* buffer, int length, int flags) {
 	InterlockedIncrement(&recv_calls_);
+	if(length<=0||(flags&(MSG_PEEK|MSG_OOB)))return real_recv(s,buffer,length,flags);
 	for (;;) {
-		int result = real_recv(s, buffer, length, flags);
-		if (result <= 0) {
-			int error = result == SOCKET_ERROR ? WSAGetLastError() : 0;
-			if (result == 0 || (error != WSAEWOULDBLOCK && error != WSAEINTR)) {
-				equip_disconnected(s);
-				daily_disconnected(s);
+		int result=equip_drain(s,buffer,length,0);
+		if(!result) {
+			result=real_recv(s,buffer,length,flags);
+			if(result<=0) {
+				int error=result==SOCKET_ERROR?WSAGetLastError():0;
+				if(result==0||(error!=WSAEWOULDBLOCK&&error!=WSAEINTR)) {
+					int pending=equip_drain(s,buffer,length,1);
+					if(pending>0)return pending;
+					equip_disconnected(s);
+					daily_disconnected(s);
+				}
+				if(result==SOCKET_ERROR)WSASetLastError(error);
+				return result;
 			}
-			if (result == SOCKET_ERROR) WSASetLastError(error);
-			return result;
+			result=daily_receive(s,buffer,result);
+			if(result)result=equip_receive(s,buffer,result,length);
 		}
-		result = daily_receive(s, buffer, result);
-		if (result) result = equip_receive(s, buffer, result);
-		if (!result) continue;
-		parse_marker(buffer, result);
-		result = strip_card_chat_packets(buffer, result);
-		if (result > 0) return result;
-		/* Returning zero means an orderly socket shutdown to the game client.
-		 * A fully consumed HROCARD packet is not a shutdown: keep receiving until
-		 * normal data or the real socket status can be returned. */
+		if(!result)continue;
+		parse_marker(buffer,result);
+		result=strip_card_chat_packets(buffer,result);
+		if(result>0)return result;
 	}
 }
 
@@ -867,56 +870,67 @@ static BOOL cooking_replay_command(const char* command) {
 	return FALSE;
 }
 
+static DWORD equip_scatter(LPWSABUF buffers,DWORD count,const char* data,DWORD length) {
+	DWORD copied=0;
+	for(DWORD i=0;i<count&&copied<length;++i) {
+		DWORD chunk=buffers[i].len<length-copied?buffers[i].len:length-copied;
+		if(chunk)CopyMemory(buffers[i].buf,data+copied,chunk);
+		copied+=chunk;
+	}
+	return copied;
+}
 static int WSAAPI hooked_wsarecv(SOCKET socket, LPWSABUF buffers, DWORD count,
 	LPDWORD received, LPDWORD flags, LPWSAOVERLAPPED overlapped,
 	LPWSAOVERLAPPED_COMPLETION_ROUTINE completion) {
 	InterlockedIncrement(&wsarecv_calls_);
+	if(overlapped||!received||!buffers||!flags||(*flags&(MSG_PEEK|MSG_OOB)))
+		return real_wsarecv(socket,buffers,count,received,flags,overlapped,completion);
+	size_t capacity=0;
+	for(DWORD i=0;i<count;++i) {
+		if(buffers[i].len>(size_t)INT_MAX-capacity){capacity=INT_MAX;break;}
+		capacity+=buffers[i].len;
+	}
+	if(!capacity)return real_wsarecv(socket,buffers,count,received,flags,overlapped,completion);
 	for (;;) {
-		int result = real_wsarecv(socket, buffers, count, received, flags, overlapped, completion);
-		if (result != 0 || !received || *received == 0 || overlapped) {
-			if (!overlapped && result == 0 && received && *received == 0) {
-				equip_disconnected(socket);
-				daily_disconnected(socket);
+		char pending[HRO_EQ_MAX_PACKET+1];
+		int pending_cap=(int)(capacity<sizeof(pending)?capacity:sizeof(pending));
+		int n=equip_drain(socket,pending,pending_cap,0);
+		if(n>0) {
+			parse_marker(pending,n);
+			n=strip_card_chat_packets(pending,n);
+			if(n>0){*received=equip_scatter(buffers,count,pending,(DWORD)n);return 0;}
+			continue;
+		}
+		int result=real_wsarecv(socket,buffers,count,received,flags,overlapped,completion);
+		if(result!=0||!*received) {
+			int error=result==SOCKET_ERROR?WSAGetLastError():0;
+			if(result==0||(error!=WSAEWOULDBLOCK&&error!=WSAEINTR)) {
+				n=equip_drain(socket,pending,pending_cap,1);
+				if(n>0){*received=equip_scatter(buffers,count,pending,(DWORD)n);return 0;}
+				equip_disconnected(socket);daily_disconnected(socket);
 			}
-			else if (result == SOCKET_ERROR) {
-				int error = WSAGetLastError();
-				if (!overlapped && error != WSAEWOULDBLOCK && error != WSAEINTR) {
-					equip_disconnected(socket);
-					daily_disconnected(socket);
-				}
-				WSASetLastError(error);
-			}
+			if(result==SOCKET_ERROR)WSASetLastError(error);
 			return result;
 		}
-
-		const DWORD original_length = *received;
-		char* contiguous = (char*)HeapAlloc(GetProcessHeap(), 0, original_length);
-		if (!contiguous)
-			return result; // Never alter normal network data when allocation fails.
-
-		DWORD copied = 0;
-		for (DWORD i = 0; i < count && copied < original_length; ++i) {
-			DWORD chunk = buffers[i].len < original_length - copied ? buffers[i].len : original_length - copied;
-			if (chunk > 0) CopyMemory(contiguous + copied, buffers[i].buf, chunk);
-			copied += chunk;
+		const DWORD original_length=*received;
+		if(original_length>(DWORD)INT_MAX)return result;
+		size_t cap=original_length;
+		if(capacity>cap)cap+=capacity-cap>HRO_EQ_MAX_PACKET?HRO_EQ_MAX_PACKET:capacity-cap;
+		char* contiguous=(char*)HeapAlloc(GetProcessHeap(),0,cap);
+		if(!contiguous)return result;
+		DWORD copied=0;
+		for(DWORD i=0;i<count&&copied<original_length;++i) {
+			DWORD chunk=buffers[i].len<original_length-copied?buffers[i].len:original_length-copied;
+			if(chunk)CopyMemory(contiguous+copied,buffers[i].buf,chunk);
+			copied+=chunk;
 		}
-		copied = (DWORD)daily_receive(socket, contiguous, (int)copied);
-		if (copied) copied = (DWORD)equip_receive(socket, contiguous, (int)copied);
-		if (copied) parse_marker(contiguous, (int)copied);
-		DWORD kept = copied ? (DWORD)strip_card_chat_packets(contiguous, (int)copied) : 0;
-		DWORD source = 0;
-		for (DWORD i = 0; i < count && source < kept; ++i) {
-			DWORD chunk = buffers[i].len < kept - source ? buffers[i].len : kept - source;
-			if (chunk > 0) CopyMemory(buffers[i].buf, contiguous + source, chunk);
-			source += chunk;
-		}
-		*received = kept;
-		HeapFree(GetProcessHeap(), 0, contiguous);
-
-		if (kept > 0)
-			return result;
-		// A block containing only internal HRO markers is not a socket close.
-		// Keep receiving until normal game data is available, mirroring hooked_recv.
+		copied=(DWORD)daily_receive(socket,contiguous,(int)copied);
+		if(copied)copied=(DWORD)equip_receive(socket,contiguous,(int)copied,(int)cap);
+		if(copied)parse_marker(contiguous,(int)copied);
+		DWORD kept=copied?(DWORD)strip_card_chat_packets(contiguous,(int)copied):0;
+		*received=equip_scatter(buffers,count,contiguous,kept);
+		HeapFree(GetProcessHeap(),0,contiguous);
+		if(kept>0)return result;
 	}
 }
 

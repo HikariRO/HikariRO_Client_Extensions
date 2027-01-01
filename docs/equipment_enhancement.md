@@ -2,7 +2,7 @@
 
 Paired test branches: emulator `hro_endgame_equipment_qol`, extensions
 `hro_equipment_enhancement_ui`. The client extension resource version is
-27.3.5.0. The installed 20250604 client and its existing itemInfo / GRFs
+27.3.6.0. The installed 20250604 client and its existing itemInfo / GRFs
 provide item icons. No EXE, GRF, Lua/LUB or item DB changes are required.
 
 ## Architecture
@@ -25,7 +25,7 @@ The server selects the default globally in `conf/import/battle_conf.txt`:
 `hro_equipment_visual_ui: yes` enables the visual window;
 `no` retains classic confirmation menus. There is no player command.
 The first valid B record from the server opens the visual session.
-Distribute DLL 27.3.5.0 or newer before enabling the visual setting.
+Distribute DLL 27.3.6.0 or newer before enabling the visual setting.
 Legacy H probes are ignored by the DLL, with no outgoing acknowledgement.
 The renderer is locally disabled on disconnect and the server excludes
 unsupported packet versions or nonzero packet-obfuscation keys.
@@ -39,9 +39,10 @@ details, X ends the visual flow. Obsolete H probes are ignored. Native responses
 The session and step must still match on click; duplicate clicks are blocked.
 Incomplete catalogue/action frames are not submitted. An offer expires on the
 client after 45 seconds (the current server's secure NPC menu timeout is 60
-seconds). No failed or stale action is replayed. A fragmented marker that
-cannot safely be removed may remain visible in game chat rather than damage
-unrelated traffic. The window does not infer a player's entitlement.
+seconds). No failed or stale action is replayed. A bounded per-socket receive filter retains fragmented candidates until the
+private signature and terminator are validated. Private records never reach
+normal chat in synchronous recv/WSARecv; rejected prefixes and ordinary bytes
+are delivered in order. Overlapped receives continue to pass through unchanged. The window does not infer a player's entitlement.
 
 The current implementation uses an independent owned Win32 window with a
 compact scrollable equipment/choice view and details pane. Literal iconless
@@ -121,6 +122,7 @@ display limit only, not a change to the actual rules.
 
 Portable test:
 `gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-function tests/equipment_protocol_test.c -o equipment_test && ./equipment_test`.
-This validates record parsing, ignored legacy probes, split frames, invalid
+This validates record parsing, ignored legacy probes, fragmented private frame
+suppression (including one-byte receives and malformed prefixes), invalid
 steps, icon associations, grouped equipment/choice isolation and native action packet layout. It does not prove
 Windows hook behavior or a full map-server build.

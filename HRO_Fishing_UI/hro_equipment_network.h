@@ -1,14 +1,15 @@
 #ifndef HRO_EQUIPMENT_NETWORK_H
 #define HRO_EQUIPMENT_NETWORK_H
-#include "hro_equipment_protocol.h"
+#include "hro_equipment_filter.h"
 
 static SRWLOCK equip_lock_=SRWLOCK_INIT;
 static HroEqProtocol equip_protocol_;
-static HroEqWire equip_wire_;
+typedef struct EquipStream { SOCKET socket; int used; HroEqFilter filter; } EquipStream;
+static EquipStream equip_streams_[16];
 static HroEqView equip_current_;
-static SOCKET equip_wire_socket_=INVALID_SOCKET,equip_socket_=INVALID_SOCKET;
+static SOCKET equip_socket_=INVALID_SOCKET;
 static SOCKET equip_cap_socket_=INVALID_SOCKET;
-static int equip_discard_,equip_visible_,equip_pending_,equip_failed_;
+static int equip_visible_,equip_pending_,equip_failed_;
 static DWORD equip_action_started_,equip_pending_started_;
 static unsigned long equip_generation_;
 
@@ -72,44 +73,46 @@ static void equip_observe_send(SOCKET socket,const char* data,int length) {
 	ReleaseSRWLockExclusive(&equip_lock_);
 }
 
-static int equip_receive(SOCKET socket,char* buffer,int length) {
+static EquipStream* equip_stream_locked(SOCKET socket,int create) {
+	EquipStream* free_slot=NULL;
+	for(size_t i=0;i<sizeof(equip_streams_)/sizeof(equip_streams_[0]);++i) {
+		EquipStream* slot=&equip_streams_[i];
+		if(slot->used&&slot->socket==socket)return slot;
+		if(!slot->used&&!free_slot) free_slot=slot;
+	}
+	if(create&&free_slot) {
+		memset(free_slot,0,sizeof(*free_slot));
+		free_slot->used=1;free_slot->socket=socket;
+		return free_slot;
+	}
+	return NULL;
+}
+static int equip_drain(SOCKET socket,char* buffer,int capacity,int finish) {
+	if(capacity<=0)return 0;
+	AcquireSRWLockExclusive(&equip_lock_);
+	EquipStream* slot=equip_stream_locked(socket,0);
+	size_t n=0;
+	if(slot) {
+		if(finish)hro_eq_filter_finish(&slot->filter);
+		n=hro_eq_filter_drain(&slot->filter,(unsigned char*)buffer,(size_t)capacity);
+	}
+	ReleaseSRWLockExclusive(&equip_lock_);
+	return (int)n;
+}
+static int equip_receive(SOCKET socket,char* buffer,int length,int capacity) {
 	AcquireSRWLockExclusive(&equip_lock_);
 	equip_native_dialog(socket,(const unsigned char*)buffer,length);
-	if(equip_wire_socket_!=socket) {
-		equip_wire_socket_=socket;equip_wire_.used=0;equip_discard_=0;
-	}
-	hro_eq_wire_feed(&equip_wire_,(const unsigned char*)buffer,(size_t)length,equip_record,&socket);
-	if(equip_discard_>0) {
-		int discard=length<equip_discard_?length:equip_discard_;
-		MoveMemory(buffer,buffer+discard,length-discard);
-		equip_discard_-=discard;length-=discard;
-	}
-	/* Remove only identified private 0x008e frames. If the marker itself is
-	 * fragmented, preserve the original bytes instead of guessing at boundaries. */
-	for(int offset=0;offset+4+HRO_EQ_MARKER_LEN<=length;) {
-		const unsigned char* b=(const unsigned char*)buffer+offset;
-		int packet=b[2]|((int)b[3]<<8),present=length-offset;
-		if(b[0]!=0x8e||b[1]!=0||packet<4+HRO_EQ_MARKER_LEN+3||
-			packet>HRO_EQ_MAX_PACKET||memcmp(b+4,HRO_EQ_MARKER,HRO_EQ_MARKER_LEN)) {
-			++offset;continue;
-		}
-		if(present>=packet) {
-			if(b[packet-1]||b[packet-2]!=';'||memchr(b+4,0,packet-5)) {++offset;continue;}
-			MoveMemory(buffer+offset,buffer+offset+packet,length-offset-packet);
-			length-=packet;
-		}else {
-			equip_discard_=packet-present;length=offset;
-		}
-	}
+	EquipStream* slot=equip_stream_locked(socket,1);
+	if(slot)length=(int)hro_eq_filter_inplace(&slot->filter,(unsigned char*)buffer,
+		(size_t)length,(size_t)capacity,equip_record,&socket);
 	ReleaseSRWLockExclusive(&equip_lock_);
 	return length;
 }
 
 static void equip_disconnected(SOCKET socket) {
 	AcquireSRWLockExclusive(&equip_lock_);
-	if(socket==equip_wire_socket_) {
-		equip_wire_socket_=INVALID_SOCKET;equip_wire_.used=0;equip_discard_=0;
-	}
+	EquipStream* slot=equip_stream_locked(socket,0);
+	if(slot)memset(slot,0,sizeof(*slot));
 	if(socket==equip_cap_socket_) equip_cap_socket_=INVALID_SOCKET;
 	if(socket==equip_socket_) {
 		equip_socket_=INVALID_SOCKET;equip_visible_=equip_pending_=equip_failed_=0;

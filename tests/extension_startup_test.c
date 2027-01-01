@@ -78,6 +78,32 @@ static int filtered(SOCKET sender, SOCKET receiver, const char* marker) {
     }
     return 1;
 }
+static int fragmented_equipment(SOCKET sender,SOCKET receiver) {
+    const char* marker="HROEQUIP|R|2|1|7|4170706C79;";
+    static const char normal[]="ordinary";
+    char packet[512],out[512];
+    int length=frame(packet,marker);
+    memcpy(packet+length,normal,sizeof(normal));length+=(int)sizeof(normal);
+    for(int width=1;width<length-(int)sizeof(normal);++width) {
+        if(!send_all(sender,packet,length)||!wait_bytes(receiver,length))return 0;
+        int got=0;
+        while(got<(int)sizeof(normal)) {
+            char buf[512];int n;
+            if(width%2) {
+                n=recv(receiver,buf,width,0);
+            } else {
+                WSABUF b[2]={{1,buf},{(ULONG)(width-1),buf+1}};
+                DWORD received=0,flags=0;
+                if(WSARecv(receiver,b,2,&received,&flags,NULL,NULL))return 0;
+                n=(int)received;
+            }
+            if(n<=0||n>(int)sizeof(normal)-got)return 0;
+            memcpy(out+got,buf,n);got+=n;
+        }
+        if(memcmp(out,normal,sizeof(normal)))return 0;
+    }
+    return 1;
+}
 int main(void) {
     WSADATA wsa;
     if(WSAStartup(MAKEWORD(2,2),&wsa)) return fail("WSAStartup");
@@ -147,6 +173,8 @@ int main(void) {
        generate outgoing bytes. Wait beyond the original login delay. */
     if(!filtered(sender,receiver,"HROEQUIP|H|12345678|474D2049636869676F;"))
         return fail("legacy equipment capability record");
+    if(!fragmented_equipment(sender,receiver)) return fail("fragmented equipment recv/WSARecv suppression");
+    puts("PASS: private equipment frames are hidden across all read sizes and scatter buffers.");
     DWORD idle_start=GetTickCount();
     do {pump();Sleep(25);} while(GetTickCount()-idle_start<2500);
     u_long queued=0;
