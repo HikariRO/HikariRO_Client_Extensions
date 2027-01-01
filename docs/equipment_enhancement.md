@@ -2,7 +2,7 @@
 
 Paired test branches: emulator `hro_endgame_equipment_qol`, extensions
 `hro_equipment_enhancement_ui`. The client extension resource version is
-27.3.6.0. The installed 20250604 client and its existing itemInfo / GRFs
+27.3.7.0. The installed 20250604 client and its existing itemInfo / GRFs
 provide item icons. No EXE, GRF, Lua/LUB or item DB changes are required.
 
 ## Architecture
@@ -25,7 +25,7 @@ The server selects the default globally in `conf/import/battle_conf.txt`:
 `hro_equipment_visual_ui: yes` enables the visual window;
 `no` retains classic confirmation menus. There is no player command.
 The first valid B record from the server opens the visual session.
-Distribute DLL 27.3.6.0 or newer before enabling the visual setting.
+Distribute DLL 27.3.7.0 or newer before enabling the visual setting.
 Legacy H probes are ignored by the DLL, with no outgoing acknowledgement.
 The renderer is locally disabled on disconnect and the server excludes
 unsupported packet versions or nonzero packet-obfuscation keys.
@@ -37,9 +37,11 @@ rows to icons, A/R/E stage and publish a complete menu/action, K clears
 details, X ends the visual flow. Obsolete H probes are ignored. Native responses:
 0x00b8 (NPC ID and displayed ordinal, 255 cancel), 0x00b9 next, 0x0146 close.
 The session and step must still match on click; duplicate clicks are blocked.
-Incomplete catalogue/action frames are not submitted. An offer expires on the
-client after 45 seconds (the current server's secure NPC menu timeout is 60
-seconds). No failed or stale action is replayed. A bounded per-socket receive filter retains fragmented candidates until the
+Incomplete catalogue/action frames are not submitted. Published visual menus do
+not expire merely because the player is reading them. The paired map-server
+keeps the native NPC timeout protection active for ordinary NPCs, exempting
+only the exact live visual menu. An unanswered submitted action still fails
+locally after eight seconds; no failed or stale action is replayed. A bounded per-socket receive filter retains fragmented candidates until the
 private signature and terminator are validated. Private records never reach
 normal chat in synchronous recv/WSARecv; rejected prefixes and ordinary bytes
 are delivered in order. Overlapped receives continue to pass through unchanged. The window does not infer a player's entitlement.
@@ -96,8 +98,8 @@ display limit only, not a change to the actual rules.
    item or enchantment NPC without any command. Set the global option
    to no and reload the battle configuration or restart the map server
    to test classic confirmation. Do not enable visual mode with older
-   DLLs. If a graphical offer has timed out, wait for the server NPC
-   timeout or relog before reopening.
+   DLLs. If a submitted action receives no response, dismiss the failure and
+   relog if the server still has an attached NPC script.
 4. Test Infinity Star Essence 108675: menu, page changes, item identity,
    current options, range list, cards, refine/grade, cancel, repeat use,
    confirm once, changed inventory, and success/failure messages.
@@ -114,11 +116,19 @@ display limit only, not a change to the actual rules.
    and the same costs/chances/slots as the classic renderer. Test clicking
    another application while the game stays visible and returning after
    minimizing/restoring.
-7. Test a classic client without the new DLL, official enchant/Lapine
+7. Click or right-click visible equipment, enchantment, result and material
+   icons, including after scrolling. The existing item-information viewer
+   reads the installed itemInfo description and artwork; it is not the native
+   inventory-instance tooltip and does not invent card/refine/random-option
+   metadata. Row selection remains local. The viewer follows the equipment
+   window, does not take focus, and closes with the current menu. Leave the
+   window open for at least 65 seconds, then Apply or cancel; check the same
+   native ordinal and no traffic or item consumption before Apply.
+8. Test a classic client without the new DLL, official enchant/Lapine
    windows, cancellation, reload, logout, warp, death, double click, slow or
    incomplete records, scroll, drag, small game window, Alt-Tab, simultaneous
    unrelated traffic and existing Attendance/Card/Fishing/Cooking/Storage UI.
-8. Do not merge either test branch until live in-game results are accepted.
+9. Do not merge either test branch until live in-game results are accepted.
 
 Portable test:
 `gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-function tests/equipment_protocol_test.c -o equipment_test && ./equipment_test`.

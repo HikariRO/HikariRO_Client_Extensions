@@ -1874,6 +1874,12 @@ static BOOL find_item_description(int id, char* output, int output_length) {
 
 /* Attendance uses the installed English description with its formatting intact.
  * The recipe book retains its existing plain-text behavior. */
+static BOOL find_equipment_item_name(uint32_t id,char* output,int output_length) {
+	load_english_item_info();
+	return hro_preview_lua_name((const char*)english_item_info_table_,
+		english_item_info_table_size_,id,output,(size_t)output_length);
+}
+
 static BOOL find_daily_item_description(uint32_t id, char* output, int output_length) {
 	load_english_item_info();
 	if (hro_preview_lua_description((const char*)english_item_info_table_,
@@ -3342,8 +3348,8 @@ static DWORD WINAPI hud_thread(void* unused) {
 			}
 		} else ShowWindow(cooking_book_, SW_HIDE);
 		daily_update_window();
-		daily_info_update_window();
 		equip_update_window();
+		daily_info_update_window();
 		Sleep(33);
 	}
 }

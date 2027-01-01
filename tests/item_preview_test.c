@@ -26,6 +26,16 @@ int main(void) {
     assert(hro_preview_lua_description(table,strlen(table),5,tiny,sizeof(tiny)));
     assert(strcmp(tiny,"First")==0);
 
+    const char names[]="[5]={unidentifiedDisplayName=\"hidden\", identifiedDisplayName=\"Star \\\"Suit\\\"\", identifiedDescriptionName={\"description\"}},"
+        "[6]={identifiedDisplayName='Next item'}";
+    assert(hro_preview_lua_name(names,strlen(names),5,out,sizeof(out)));
+    assert(strcmp(out,"Star \"Suit\"")==0);
+    assert(hro_preview_lua_name(names,strlen(names),6,out,sizeof(out)) && strcmp(out,"Next item")==0);
+    assert(!hro_preview_lua_name(names,strlen(names),4,out,sizeof(out)));
+    assert(!hro_preview_lua_name("[5]={unidentifiedDisplayName=\"wrong\"}",strlen("[5]={unidentifiedDisplayName=\"wrong\"}"),5,out,sizeof(out)));
+    assert(!hro_preview_lua_name("[5]={identifiedDisplayName=bad()}",strlen("[5]={identifiedDisplayName=bad()}"),5,out,sizeof(out)));
+    assert(hro_preview_lua_name(names,strlen(names),5,tiny,sizeof(tiny)) && strcmp(tiny,"Star ")==0);
+
     static HroPreviewText view;
     hro_preview_parse(L"^FF0000Red^000000 black\n\n"
       L"<NAVI>[NPC]<INFO>test_map,21,34,0,100,0,0</INFO></NAVI>\n"

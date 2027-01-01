@@ -10,7 +10,7 @@ static HroEqView equip_current_;
 static SOCKET equip_socket_=INVALID_SOCKET;
 static SOCKET equip_cap_socket_=INVALID_SOCKET;
 static int equip_visible_,equip_pending_,equip_failed_;
-static DWORD equip_action_started_,equip_pending_started_;
+static DWORD equip_pending_started_;
 static unsigned long equip_generation_;
 
 static void equip_record(void* context,const char* record) {
@@ -36,7 +36,7 @@ static void equip_record(void* context,const char* record) {
 	}else if(event==1) {
 		equip_current_=equip_protocol_.work;
 		equip_socket_=socket;equip_visible_=1;equip_pending_=equip_failed_=0;
-		equip_action_started_=GetTickCount();++equip_generation_;
+		++equip_generation_;
 	}
 }
 
@@ -144,8 +144,7 @@ static int equip_send(SOCKET socket,const unsigned char* packet,size_t length) {
 static void equip_submit(uint32_t serial,uint32_t step,uint32_t choice) {
 	AcquireSRWLockExclusive(&equip_lock_);
 	if(!equip_visible_||equip_pending_||equip_failed_||equip_socket_==INVALID_SOCKET||
-		equip_socket_!=equip_cap_socket_||serial!=equip_current_.serial||step!=equip_current_.step||
-		(equip_current_.type!=HRO_EQ_CLOSE&&GetTickCount()-equip_action_started_>=45000u)) {
+		equip_socket_!=equip_cap_socket_||serial!=equip_current_.serial||step!=equip_current_.step) {
 		ReleaseSRWLockExclusive(&equip_lock_);return;
 	}
 	unsigned char packet[7];size_t n=hro_eq_reply(&equip_current_,choice,packet);
@@ -168,9 +167,6 @@ static int equip_snapshot(HroEqView* view,unsigned long* generation,int* pending
 	DWORD now=GetTickCount();
 	if(equip_pending_&&now-equip_pending_started_>=8000u) {
 		equip_pending_=0;equip_failed_=1;++equip_generation_;
-	}
-	if(equip_visible_&&!equip_failed_&&equip_current_.type!=HRO_EQ_CLOSE&&now-equip_action_started_>=45000u) {
-		equip_failed_=1;++equip_generation_;
 	}
 	if(*generation!=equip_generation_) {
 		*view=equip_current_;*generation=equip_generation_;

@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static HWND owner_,equipment_;
+static HWND owner_,equipment_,info_;
 static unsigned seen_;
 static const char* classes[] = {
     "HROFishingHUD", "HROFishingAlbum", "HROCardAlbum", "HROCookingBook",
@@ -22,6 +22,7 @@ static BOOL CALLBACK find_extension_windows(HWND window, LPARAM unused) {
     char name[64];
     if (!GetClassNameA(window, name, sizeof(name))) return TRUE;
     if (!strcmp(name,"HROEquipmentEnhancement")) equipment_=window;
+    if (!strcmp(name,"HRODailyItemInformation")) info_=window;
     for (unsigned i=0; i<sizeof(classes)/sizeof(classes[0]); ++i)
         if (!strcmp(name, classes[i])) seen_ |= 1u << i;
     return TRUE;
@@ -40,6 +41,18 @@ static int fail(const char* why) {
     return 1;
 }
 
+static int wait_equipment_info(const char* item_name) {
+    DWORD start=GetTickCount();char name[128]={0};
+    do {
+        pump();Sleep(25);
+        if(info_ && IsWindowVisible(info_) && GetWindow(info_,GW_OWNER)==equipment_) {
+            GetWindowTextA(info_,name,sizeof(name));
+            if(!strcmp(name,item_name))return !(GetWindowLongPtrA(info_,GWL_EXSTYLE)&WS_EX_TOPMOST);
+        }
+    } while(GetTickCount()-start<3000);
+    fprintf(stderr,"Item popup expected %s, got %s\n",item_name,name);
+    return 0;
+}
 static int frame(char* out, const char* marker) {
     int length=4+(int)strlen(marker)+1;
     out[0]=(char)0x8e; out[1]=0;
@@ -325,7 +338,8 @@ int main(void) {
             "HROEQUIP|I|4|3|310002;",
             "HROEQUIP|L|4|0|4048524F4551343A524F573A343A3239;",
             "HROEQUIP|L|4|450172|506F776572205369676E6574206F662053746172;",
-            "HROEQUIP|L|4|0|436F73743A2033207820467261676D656E74;",
+            "HROEQUIP|L|4|310003|526573756C743A205370656564;",
+            "HROEQUIP|L|4|501|436F73743A2033207820506F74696F6E;",
             "HROEQUIP|L|4|0|4048524F4551343A454E44524F57;",
             "HROEQUIP|I|4|4|310003;",
             "HROEQUIP|L|4|0|4048524F4551343A454E44;",
@@ -346,13 +360,36 @@ int main(void) {
         UpdateWindow(equipment_);
         SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-60,client.bottom-22));
         SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(30,75));
+        if(!wait_equipment_info("Power Signet of Star"))return fail("equipment item information");
+        SendMessageA(info_,WM_CLOSE,0,0);
+        UpdateWindow(equipment_);
         SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-80,107));
         // Switching equipment must clear the prior result selection.
         SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(30,107));
         SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-60,client.bottom-22));
         step_start=GetTickCount();do {pump();Sleep(25);}while(GetTickCount()-step_start<150);
         queued=0;if(ioctlsocket(sender,FIONREAD,&queued)||queued)return fail("grouped selection sent traffic");
-        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-80,75));
+        UpdateWindow(equipment_);
+        int icon_x=client.right*46/100+25;
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(icon_x,75));
+        if(!wait_equipment_info("Speed"))return fail("enchantment item information");
+        SendMessageA(info_,WM_CLOSE,0,0);
+        UpdateWindow(equipment_);
+        int detail_y=57+(client.bottom-42-8-57)*63/100+22+13;
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(icon_x,detail_y));
+        if(!wait_equipment_info("Result: Speed"))return fail("result item information");
+        SendMessageA(info_,WM_CLOSE,0,0);
+        UpdateWindow(equipment_);
+        SendMessageA(equipment_,WM_RBUTTONUP,0,MAKELPARAM(icon_x,detail_y+32));
+        if(!wait_equipment_info("Cost: 3 x Potion"))return fail("material item information");
+        queued=0;if(ioctlsocket(sender,FIONREAD,&queued)||queued)return fail("item inspection sent traffic");
+        // Leave the menu open past the old 45-second client and 60-second
+        // server deadlines. The actual DLL must still submit the same ordinal.
+        step_start=GetTickCount();
+        do {pump();Sleep(100);}while(GetTickCount()-step_start<65000u);
+        if(!IsWindowVisible(equipment_)||!IsWindowVisible(info_))return fail("idle equipment/item popup closed");
+        SendMessageA(info_,WM_CLOSE,0,0);
+        puts("PASS: equipment, enchantment, result and material inspections send no traffic; menu and description remain open after 65 seconds.");
         HWND other=CreateWindowExA(0,"STATIC","Other application fixture",WS_OVERLAPPEDWINDOW|WS_VISIBLE,
             720,40,200,180,NULL,NULL,GetModuleHandleA(NULL),NULL);
         if(!other)return fail("other window fixture");

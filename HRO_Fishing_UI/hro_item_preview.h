@@ -56,12 +56,12 @@ static const char* hro_preview_string(const char* p, const char* end,
 }
 /* Read the consecutive quoted entries in identifiedDescriptionName,
  * preserving empty entries, markup, escaped quotes, and embedded braces. */
-static int hro_preview_lua_description(const char* data, size_t size,
-    uint32_t wanted, char* out, size_t cap) {
+static int hro_preview_lua_field(const char* data, size_t size,
+    uint32_t wanted, const char* field, int table, char* out, size_t cap) {
     if (!data || !out || cap<2) return 0;
     out[0]=0;
     const char* end=data+size;
-    const char field[]="identifiedDescriptionName";
+    const size_t field_length=strlen(field);
     for (const char* p=data;p<end;) {
         p=hro_preview_skip(p,end);
         if (p>=end) break;
@@ -99,11 +99,19 @@ static int hro_preview_lua_description(const char* data, size_t size,
                 const char* a=q++;
                 while (q<end && ((*q>='A' && *q<='Z') || (*q>='a' && *q<='z') ||
                     (*q>='0' && *q<='9') || *q=='_')) ++q;
-                if (depth!=1 || (size_t)(q-a)!=sizeof(field)-1 ||
-                    memcmp(a,field,sizeof(field)-1)!=0) continue;
+                if (depth!=1 || (size_t)(q-a)!=field_length ||
+                    memcmp(a,field,field_length)!=0) continue;
                 q=hro_preview_skip(q,end);
                 if (q>=end || *q++!='=') return 0;
                 q=hro_preview_skip(q,end);
+                if (!table) {
+                    if (q>=end || (*q!='"' && *q!='\'')) return 0;
+                    size_t used=0;
+                    const char quote=*q;
+                    const char* after=hro_preview_string(q,end,out,cap,&used);
+                    out[used]=0;
+                    return used>0 && after>q+1 && after[-1]==quote;
+                }
                 if (q>=end || *q++!='{') return 0;
                 size_t used=0; int entries=0;
                 while (q<end) {
@@ -122,6 +130,13 @@ static int hro_preview_lua_description(const char* data, size_t size,
         return 0; /* never take the following item's description */
     }
     return 0;
+}
+
+static int hro_preview_lua_description(const char* data,size_t size,uint32_t wanted,char* out,size_t cap) {
+    return hro_preview_lua_field(data,size,wanted,"identifiedDescriptionName",1,out,cap);
+}
+static int hro_preview_lua_name(const char* data,size_t size,uint32_t wanted,char* out,size_t cap) {
+    return hro_preview_lua_field(data,size,wanted,"identifiedDisplayName",0,out,cap);
 }
 
 typedef struct HroPreviewNav {

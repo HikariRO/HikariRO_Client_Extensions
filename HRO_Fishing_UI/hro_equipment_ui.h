@@ -24,6 +24,14 @@ static int equip_ui_pending_,equip_ui_failed_,equip_selected_=-1,equip_row_scrol
 static int equip_result_selected_=-1,equip_result_scroll_;
 static uint32_t equip_ui_serial_,equip_ui_step_;
 static RECT equip_rows_rect_,equip_results_rect_,equip_lines_rect_,equip_primary_rect_,equip_close_rect_;
+#define EQ_HIT_MAX (HRO_EQ_MAX_ROWS+HRO_EQ_PREVIEW_ROWS+HRO_EQ_MAX_LINES)
+typedef struct EquipItemHit {
+	RECT icon,row;
+	uint32_t item;
+	char label[HRO_EQ_TEXT];
+} EquipItemHit;
+static EquipItemHit equip_item_hits_[EQ_HIT_MAX];
+static int equip_item_hit_count_;
 static int equip_line_scroll_max_,equip_was_active_;
 static int equip_drag_;static POINT equip_drag_start_,equip_drag_origin_;
 static int equip_move_x_,equip_move_y_,equip_positioned_;
@@ -76,6 +84,26 @@ static void equip_plain(const char* src,char* dst,size_t cap) {
 	}
 	dst[used]=0;
 }
+/* Hit boxes are rebuilt from the actual painted and clipped rows/lines,
+ * including the current scroll offsets. The ID is the same one drawn. */
+static void equip_add_item_hit(RECT icon,RECT row,RECT clip,uint32_t item,const char* label) {
+	if(!item||equip_item_hit_count_>=EQ_HIT_MAX)return;
+	EquipItemHit* h=&equip_item_hits_[equip_item_hit_count_];
+	if(!IntersectRect(&h->icon,&icon,&clip)||!IntersectRect(&h->row,&row,&clip))return;
+	h->item=item;
+	equip_plain(label,h->label,sizeof(h->label));
+	++equip_item_hit_count_;
+}
+static const EquipItemHit* equip_item_at(POINT point,int icon_only) {
+	for(int i=equip_item_hit_count_-1;i>=0;--i) {
+		const EquipItemHit* h=&equip_item_hits_[i];
+		if(PtInRect(icon_only?&h->icon:&h->row,point))return h;
+	}
+	return NULL;
+}
+static void equip_inspect(HWND window,const EquipItemHit* h) {
+	if(h)daily_info_select_equipment(window,h->item,h->label);
+}
 static void equip_button(HDC dc,RECT r,const char* title,int enabled,int primary) {
 	equip_fill(dc,r,enabled?(primary?RGB(46,102,133):RGB(218,229,234)):RGB(222,226,228));
 	equip_border(dc,r,RGB(142,164,173));
@@ -125,11 +153,13 @@ static void equip_draw_row(HDC dc,RECT pane,int j,int selected,int scroll,uint32
 	equip_border(dc,cell,RGB(224,233,237));
 	RECT icon={cell.left+5,cell.top+2,cell.left+31,cell.bottom-2};
 	equip_icon(dc,icon,item);
+	equip_add_item_hit(icon,cell,pane,item,name);
 	RECT text={cell.left+(item?35:7),cell.top,cell.right-4,cell.bottom};
 	char plain[HRO_EQ_TEXT];equip_plain(name,plain,sizeof(plain));
 	equip_text(dc,text,plain,RGB(28,48,58),DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
 }
 static void equip_draw(HDC dc,RECT r) {
+	equip_item_hit_count_=0;
 	RECT header={0,0,r.right,EQ_HEADER},footer={0,r.bottom-EQ_FOOTER,r.right,r.bottom};
 	equip_fill(dc,r,RGB(237,242,244));equip_border(dc,r,RGB(94,117,129));
 	equip_fill(dc,header,RGB(36,74,96));
@@ -225,6 +255,9 @@ static void equip_draw(HDC dc,RECT r) {
 			if(y+h>lines.top&&y<lines.bottom) {
 				RECT icon={lines.left+6,y+2,lines.left+33,y+29};
 				equip_icon(dc,icon,line->item);
+				RECT hitrow={lines.left+1,y,lines.right-8,y+h};
+				RECT clip={lines.left+1,lines.top+1,lines.right-8,lines.bottom-1};
+				equip_add_item_hit(icon,hitrow,clip,line->item,line->text);
 				RECT text={lines.left+(line->item?40:8),y+3,lines.right-12,y+h-2};
 				char plain[HRO_EQ_TEXT];equip_plain(line->text,plain,sizeof(plain));
 				equip_text(dc,text,plain,RGB(33,50,59),DT_WORDBREAK);
@@ -268,6 +301,16 @@ static LRESULT CALLBACK equip_window_proc(HWND window,UINT msg,WPARAM w,LPARAM l
 	switch(msg) {
 	case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
 	case WM_ERASEBKGND:return 1;
+	case WM_SIZE:
+		equip_item_hit_count_=0;InvalidateRect(window,NULL,FALSE);return 0;
+	case WM_SETCURSOR:
+		if(LOWORD(l)==HTCLIENT) {
+			POINT cursor;GetCursorPos(&cursor);ScreenToClient(window,&cursor);
+			SetCursor(LoadCursor(NULL,equip_item_at(cursor,1)?IDC_HAND:IDC_ARROW));return TRUE;
+		}
+		break;
+	case WM_RBUTTONUP:
+		equip_inspect(window,equip_item_at(pt,0));return 0;
 	case WM_LBUTTONDOWN:
 		if(PtInRect(&equip_close_rect_,pt)) {equip_request_close();return 0;}
 		if(pt.y<EQ_HEADER) {
@@ -275,14 +318,22 @@ static LRESULT CALLBACK equip_window_proc(HWND window,UINT msg,WPARAM w,LPARAM l
 			RECT r;GetWindowRect(window,&r);equip_drag_origin_.x=r.left;equip_drag_origin_.y=r.top;
 			SetCapture(window);return 0;
 		}
+		// Inspecting never submits an NPC response. Row clicks still select,
+		// while clicking the icon also opens its local item information.
+		equip_inspect(window,equip_item_at(pt,1));
+		if(PtInRect(&equip_lines_rect_,pt)) {
+			if(!equip_item_at(pt,1))equip_inspect(window,equip_item_at(pt,0));
+			return 0;
+		}
 		if(!equip_ui_pending_&&!equip_ui_failed_&&equip_layout_.count&&PtInRect(&equip_rows_rect_,pt)) {
 			int y=pt.y-equip_rows_rect_.top-2;
 			int i=equip_row_scroll_+y/EQ_ROW;
 			if(y>=0&&y<equip_page(equip_rows_rect_,EQ_ROW)*EQ_ROW&&i<(int)equip_layout_.count){
 				uint32_t nav=hro_eq_navigation_choice(&equip_view_,&equip_layout_,i);
 				if(nav) equip_submit(equip_view_.serial,equip_view_.step,nav);
-				else {
-					equip_selected_=i;equip_result_selected_=-1;equip_result_scroll_=equip_line_scroll_=0;InvalidateRect(window,NULL,FALSE);
+				else if(equip_selected_!=i) {
+					equip_selected_=i;equip_result_selected_=-1;equip_result_scroll_=equip_line_scroll_=0;
+					equip_item_hit_count_=0;InvalidateRect(window,NULL,FALSE);
 				}
 			}
 			return 0;
@@ -292,7 +343,9 @@ static LRESULT CALLBACK equip_window_proc(HWND window,UINT msg,WPARAM w,LPARAM l
 			int count=(int)hro_eq_group_choices(&equip_view_,&equip_layout_,equip_selected_,choices);
 			int y=pt.y-equip_results_rect_.top-2,i=equip_result_scroll_+y/EQ_ROW;
 			if(y>=0&&y<equip_page(equip_results_rect_,EQ_ROW)*EQ_ROW&&i<count) {
-				equip_result_selected_=i;equip_line_scroll_=0;InvalidateRect(window,NULL,FALSE);
+				if(equip_result_selected_!=i) {
+					equip_result_selected_=i;equip_line_scroll_=0;equip_item_hit_count_=0;InvalidateRect(window,NULL,FALSE);
+				}
 			}
 			return 0;
 		}
@@ -335,7 +388,7 @@ static LRESULT CALLBACK equip_window_proc(HWND window,UINT msg,WPARAM w,LPARAM l
 			if(equip_line_scroll_<0)equip_line_scroll_=0;
 			if(equip_line_scroll_>equip_line_scroll_max_)equip_line_scroll_=equip_line_scroll_max_;
 		}
-		InvalidateRect(window,NULL,FALSE);return 0;
+		equip_item_hit_count_=0;InvalidateRect(window,NULL,FALSE);return 0;
 	}
 	case WM_CLOSE:
 		equip_request_close();
@@ -348,6 +401,7 @@ static LRESULT CALLBACK equip_window_proc(HWND window,UINT msg,WPARAM w,LPARAM l
 		if(bm)DeleteObject(bm);if(mem)DeleteDC(mem);EndPaint(window,&ps);return 0;
 	}
 	case WM_DESTROY:
+		daily_info_close_equipment(window);equip_item_hit_count_=0;
 		for(int i=0;i<EQ_CACHE;++i)if(equip_icons_[i].image)DeleteObject(equip_icons_[i].image);
 		memset(equip_icons_,0,sizeof(equip_icons_));return 0;
 	}
@@ -365,6 +419,9 @@ static void equip_update_window(void) {
 	if(!equip_window_)return;
 	unsigned long prev=equip_seen_generation_;
 	int active=equip_snapshot(&equip_view_,&equip_seen_generation_,&equip_ui_pending_,&equip_ui_failed_);
+	if(!active||!equip_was_active_||equip_view_.serial!=equip_ui_serial_||equip_view_.step!=equip_ui_step_) {
+		daily_info_close_equipment(equip_window_);equip_item_hit_count_=0;
+	}
 	if(active&&(!equip_was_active_||equip_view_.serial!=equip_ui_serial_||equip_view_.step!=equip_ui_step_||
 		(prev!=equip_seen_generation_&&!equip_ui_pending_&&!equip_ui_failed_))) {
 		equip_ui_serial_=equip_view_.serial;equip_ui_step_=equip_view_.step;
