@@ -20,7 +20,7 @@ static HroEqPresentation equip_layout_;
 static unsigned long equip_seen_generation_;
 static int equip_ui_pending_,equip_ui_failed_,equip_selected_=-1,equip_row_scroll_,equip_line_scroll_;
 static uint32_t equip_ui_serial_,equip_ui_step_;
-static RECT equip_rows_rect_,equip_lines_rect_,equip_primary_rect_,equip_cancel_rect_,equip_close_rect_;
+static RECT equip_rows_rect_,equip_lines_rect_,equip_primary_rect_,equip_close_rect_;
 static int equip_line_scroll_max_,equip_was_active_;
 static int equip_drag_;static POINT equip_drag_start_,equip_drag_origin_;
 static int equip_move_x_,equip_move_y_,equip_positioned_;
@@ -149,19 +149,23 @@ static void equip_draw(HDC dc,RECT r) {
 			RECT icon={cell.left+5,cell.top+2,cell.left+31,cell.bottom-2};
 			equip_icon(dc,icon,row->item);
 			RECT text={cell.left+(row->item?35:7),cell.top,cell.right-4,cell.bottom};
-			char plain[HRO_EQ_LABEL];equip_plain(row->text,plain,sizeof(plain));
+			char plain[HRO_EQ_LABEL];equip_plain(hro_eq_visible_label(row,&equip_layout_),plain,sizeof(plain));
 			equip_text(dc,text,plain,RGB(28,48,58),DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
 		}
 		equip_scroll_thumb(dc,rows,equip_row_scroll_,(int)equip_layout_.count,page);
 		label.left=lines.left;label.right=lines.right;
 	}
-	equip_text(dc,label,equip_layout_.confirm?"CONFIRM OPERATION":equip_view_.type==HRO_EQ_CLOSE?"RESULT":"DETAILS",RGB(48,85,104),DT_LEFT|DT_SINGLELINE|DT_VCENTER);
+	equip_text(dc,label,equip_layout_.direct?"POSSIBLE RESULTS":equip_layout_.confirm?"CONFIRM OPERATION":equip_view_.type==HRO_EQ_CLOSE?"RESULT":"DETAILS",RGB(48,85,104),DT_LEFT|DT_SINGLELINE|DT_VCENTER);
 	equip_fill(dc,lines,RGB(250,252,252));equip_border(dc,lines,RGB(181,199,206));
 	/* Use actual wrapped-text heights rather than one oversized fixed row
 	 * per message. Pixel scrolling also handles an unusually long line. */
 	int heights[HRO_EQ_MAX_LINES],total=8;
+	uint32_t shown_lines=equip_view_.line_count;
+	/* Nothing is sent on a local equipment click. The common server
+	 * preview becomes visible only for a valid selected target. */
+	if(equip_layout_.direct&&!hro_eq_primary_choice(&equip_view_,&equip_layout_,equip_selected_))shown_lines=0;
 	int pane_width=lines.right-lines.left-12;
-	for(uint32_t i=0;i<equip_view_.line_count;++i) {
+	for(uint32_t i=0;i<shown_lines;++i) {
 		char plain[HRO_EQ_TEXT];equip_plain(equip_view_.lines[i].text,plain,sizeof(plain));
 		heights[i]=equip_detail_height(dc,pane_width,&equip_view_.lines[i],plain);
 		total+=heights[i];
@@ -172,7 +176,7 @@ static void equip_draw(HDC dc,RECT r) {
 	int y=lines.top+4-equip_line_scroll_,save=SaveDC(dc);
 	if(save) {
 		IntersectClipRect(dc,lines.left+1,lines.top+1,lines.right-8,lines.bottom-1);
-		for(uint32_t i=0;i<equip_view_.line_count;++i) {
+		for(uint32_t i=0;i<shown_lines;++i) {
 			HroEqLine* line=&equip_view_.lines[i];int h=heights[i];
 			if(y+h>lines.top&&y<lines.bottom) {
 				RECT icon={lines.left+6,y+2,lines.left+33,y+29};
@@ -186,30 +190,27 @@ static void equip_draw(HDC dc,RECT r) {
 		RestoreDC(dc,save);
 	}
 	equip_scroll_thumb(dc,lines,equip_line_scroll_,total,visible);
-	if(!equip_view_.line_count) {
+	if(!shown_lines) {
 		RECT hint={lines.left+8,lines.top+8,lines.right-8,lines.bottom-8};
-		equip_text(dc,hint,has_rows?"Choose an available option.":"Waiting for the server.",
-			RGB(95,115,123),DT_WORDBREAK);
+		const char* message=equip_layout_.direct?
+			(equip_view_.inline_ready?"Select equipment to view possible results.":"Preview unavailable. Close and reopen."):
+			has_rows?"Choose an available option.":"Waiting for the server.";
+		equip_text(dc,hint,message,RGB(95,115,123),DT_WORDBREAK);
 	}
 	equip_fill(dc,footer,RGB(222,232,236));
-	SetRectEmpty(&equip_primary_rect_);SetRectEmpty(&equip_cancel_rect_);
+	SetRectEmpty(&equip_primary_rect_);
 	int show_primary=equip_ui_failed_||equip_view_.type!=HRO_EQ_MENU||has_rows||equip_layout_.confirm;
 	if(show_primary) {
 		SetRect(&equip_primary_rect_,r.right-110,r.bottom-33,r.right-10,r.bottom-8);
 		const char* primary=equip_ui_failed_?"Dismiss":equip_view_.type==HRO_EQ_NEXT?"Continue":
-			equip_view_.type==HRO_EQ_CLOSE?"OK":equip_layout_.confirm?
+			equip_view_.type==HRO_EQ_CLOSE?"OK":equip_layout_.direct?"Apply":equip_layout_.confirm?
 			(equip_view_.kind==2?"Apply":"Confirm"):"Select";
 		int enabled=equip_ui_failed_||(!equip_ui_pending_&&(equip_view_.type!=HRO_EQ_MENU||
 			hro_eq_primary_choice(&equip_view_,&equip_layout_,equip_selected_)));
 		equip_button(dc,equip_primary_rect_,primary,enabled,1);
 	}
-	if(equip_view_.type==HRO_EQ_MENU&&!equip_ui_failed_) {
-		int right=show_primary?r.right-118:r.right-10;
-		SetRect(&equip_cancel_rect_,right-100,r.bottom-33,right,r.bottom-8);
-		equip_button(dc,equip_cancel_rect_,"Cancel",!equip_ui_pending_,0);
-	}
-	int status_right=equip_cancel_rect_.right?equip_cancel_rect_.left-6:
-		show_primary?equip_primary_rect_.left-6:r.right-10;
+	// The titlebar X is the only cancellation control.
+	int status_right=show_primary?equip_primary_rect_.left-6:r.right-10;
 	RECT status={10,r.bottom-36,status_right,r.bottom-4};
 	const char* message=equip_ui_failed_?"Request expired. Reopen or relog.":equip_ui_pending_?"Waiting for server...":
 		(equip_line_scroll_max_||equip_max_scroll((int)equip_layout_.count,equip_page(rows,EQ_ROW)))?"Scroll for more.":"";
@@ -232,7 +233,11 @@ static LRESULT CALLBACK equip_window_proc(HWND window,UINT msg,WPARAM w,LPARAM l
 			int y=pt.y-equip_rows_rect_.top-2;
 			int i=equip_row_scroll_+y/EQ_ROW;
 			if(y>=0&&y<equip_page(equip_rows_rect_,EQ_ROW)*EQ_ROW&&i<(int)equip_layout_.count){
-				equip_selected_=i;InvalidateRect(window,NULL,FALSE);
+				uint32_t nav=hro_eq_navigation_choice(&equip_view_,&equip_layout_,i);
+				if(nav) equip_submit(equip_view_.serial,equip_view_.step,nav);
+				else {
+					equip_selected_=i;equip_line_scroll_=0;InvalidateRect(window,NULL,FALSE);
+				}
 			}
 			return 0;
 		}
@@ -244,9 +249,6 @@ static LRESULT CALLBACK equip_window_proc(HWND window,UINT msg,WPARAM w,LPARAM l
 					equip_submit(equip_view_.serial,equip_view_.step,choice);
 			}
 			return 0;
-		}
-		if(!equip_ui_pending_&&!equip_ui_failed_&&equip_view_.type==HRO_EQ_MENU&&PtInRect(&equip_cancel_rect_,pt)) {
-			equip_request_close();return 0;
 		}
 		return 0;
 	case WM_MOUSEMOVE:
@@ -321,7 +323,7 @@ static void equip_update_window(void) {
 	 * Long result text retains the full scrollable body. */
 	if(equip_view_.type==HRO_EQ_CLOSE&&equip_view_.line_count<=3) {
 		target_width=440;target_height=190;
-	} else if(equip_layout_.count&&equip_layout_.count<=3&&equip_view_.line_count<=4) {
+	} else if(!equip_layout_.direct&&equip_layout_.count&&equip_layout_.count<=3&&equip_view_.line_count<=4) {
 		target_height=285;
 	}
 	int width=r.right<target_width?r.right:target_width,height=r.bottom<target_height?r.bottom:target_height;

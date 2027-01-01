@@ -18,6 +18,7 @@ typedef struct HroEqRow { uint32_t item; char text[HRO_EQ_LABEL]; int received; 
 typedef struct HroEqLine { uint32_t item; char text[HRO_EQ_TEXT]; } HroEqLine;
 typedef struct HroEqView {
 	uint32_t serial,npc,kind,step,type,count,line_count;
+	int inline_ready;
 	HroEqRow rows[HRO_EQ_MAX_ROWS];
 	HroEqLine lines[HRO_EQ_MAX_LINES];
 } HroEqView;
@@ -25,6 +26,7 @@ typedef struct HroEqProtocol {
 	HroEqView work;
 	uint32_t icons[HRO_EQ_MAX_ROWS];
 	int valid, building, published;
+	int preview_phase;
 } HroEqProtocol;
 typedef struct HroEqWire { unsigned char bytes[HRO_EQ_MAX_PACKET]; size_t used; } HroEqWire;
 
@@ -72,16 +74,44 @@ static int hro_eq_record(HroEqProtocol* state,const char* record) {
 	if(record[0]=='X'||record[0]=='K') {
 		if(!hro_daily_number(&p,&serial,0)||serial!=v->serial) return 0;
 		if(record[0]=='X') {state->valid=0;state->published=0;return 2;}
-		v->line_count=0;return 0;
+		v->line_count=0;v->inline_ready=0;state->preview_phase=0;return 0;
 	}
 	if(!hro_daily_number(&p,&serial,'|')||serial!=v->serial) return 0;
 	switch(record[0]) {
 	case 'L': case 'T': {
 		if(!hro_daily_number(&p,&item,'|')) return 0;
 		char text[HRO_EQ_LABEL];
-		if(!hro_eq_decode(p,text,sizeof(text))) return 0;
+		if(!hro_eq_decode(p,text,sizeof(text))) {
+			if(state->preview_phase) {state->preview_phase=-1;v->inline_ready=0;}
+			return 0;
+		}
+		/* Reuse the current server's L/T transport; these exact, iconless
+		 * sentinels are consumed as metadata only in YAML Lapine views.
+		 * The representative item's current options are intentionally
+		 * skipped: the possible device results are shared by all targets. */
+		if(v->kind==2&&record[0]=='L'&&!item) {
+			if(!strcmp(text,"@HROEQ2:BEGIN")) {
+				state->preview_phase=(!state->building&&!v->line_count&&!state->preview_phase)?1:-1;
+				v->inline_ready=0;return 0;
+			}
+			if(!strcmp(text,"@HROEQ2:RANGES")) {
+				state->preview_phase=state->preview_phase==1?2:-1;
+				v->inline_ready=0;return 0;
+			}
+			if(!strcmp(text,"@HROEQ2:END")) {
+				v->inline_ready=(state->preview_phase==1||state->preview_phase==3)&&v->line_count>0;
+				state->preview_phase=v->inline_ready?4:-1;return 0;
+			}
+			if(state->preview_phase==2&&!strncmp(text,"Configured random option slots: ",32))
+				state->preview_phase=3;
+		}
+		if(state->preview_phase==2||state->preview_phase==-1) return 0;
+		if(state->preview_phase==4) {state->preview_phase=-1;v->inline_ready=0;return 0;}
 		if(record[0]=='L') {
-			if(v->line_count>=HRO_EQ_MAX_LINES) return 0;
+			if(v->line_count>=HRO_EQ_MAX_LINES) {
+				if(state->preview_phase){state->preview_phase=-1;v->inline_ready=0;}
+				return 0;
+			}
 			HroEqLine* l=&v->lines[v->line_count++];
 			l->item=item; strcpy(l->text,text);
 		}else if(v->line_count) {
@@ -132,6 +162,8 @@ static void hro_eq_after_reply(HroEqProtocol* state) {
 	if(state->work.type==HRO_EQ_MENU) {
 		memset(state->icons,0,sizeof(state->icons));
 		state->work.line_count=0;
+		state->work.inline_ready=0;
+		state->preview_phase=0;
 	}
 }
 /* Codes and offsets are the standard unshuffled 20250604 NPC responses.

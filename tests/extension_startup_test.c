@@ -219,32 +219,83 @@ int main(void) {
         step_start=GetTickCount();
         do {pump();Sleep(25);}while(IsWindowVisible(equipment_)&&GetTickCount()-step_start<3000);
         if(IsWindowVisible(equipment_))return fail("result did not close");
-        /* Reopen and cancel through the titlebar, then reopen once more
-           through the footer; both use the established native cancel. */
-        for(int pass=0;pass<2;++pass) {
-            const char* begin=pass?"HROEQUIP|B|3|1234|2;":"HROEQUIP|B|2|1234|2;";
-            const char* action=pass?"HROEQUIP|A|3|1|1|2;":"HROEQUIP|A|2|1|1|2;";
-            const char* row1=pass?"HROEQUIP|R|3|1|1|43616E63656C;":"HROEQUIP|R|2|1|1|43616E63656C;";
-            const char* row2=pass?"HROEQUIP|R|3|1|2|4E6562756C61;":"HROEQUIP|R|2|1|2|4E6562756C61;";
-            const char* end=pass?"HROEQUIP|E|3|1;":"HROEQUIP|E|2|1;";
-            if(!filtered(sender,receiver,begin)||!filtered(sender,receiver,action)||
-               !filtered(sender,receiver,row1)||!filtered(sender,receiver,row2)||!filtered(sender,receiver,end))
-                return fail("reopen equipment menu");
-            step_start=GetTickCount();
-            do {pump();Sleep(25);} while(!IsWindowVisible(equipment_)&&GetTickCount()-step_start<3000);
-            if(!IsWindowVisible(equipment_))return fail("reopened equipment window");
-            GetClientRect(equipment_,&client);UpdateWindow(equipment_);
-            SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,pass?
-                MAKELPARAM(client.right-168,client.bottom-22):MAKELPARAM(client.right-18,15));
-            if(!wait_bytes(sender,7))return fail("equipment cancel response");
-            n=recv(sender,(char*)choose,sizeof(choose),0);
-            const unsigned char expected_cancel[]={0xb8,0,0xd2,4,0,0,255};
-            if(n!=7||memcmp(choose,expected_cancel,7))return fail("equipment cancel packet");
-            step_start=GetTickCount();
-            do {pump();Sleep(25);}while(IsWindowVisible(equipment_)&&GetTickCount()-step_start<3000);
-            if(IsWindowVisible(equipment_))return fail("cancel did not close");
-        }
-        puts("PASS: actual equipment window preserves hidden-row ordinals, direct Apply, compact result, X and footer cancellation.");
+        /* Single-window YAML mode: two targets, one shared preview,
+           no outgoing packet when either row is selected locally. */
+        const char* inline_page[]={
+            "HROEQUIP|B|2|1234|2;",
+            "HROEQUIP|K|2;",
+            "HROEQUIP|L|2|0|4048524F4551323A424547494E;",
+            "HROEQUIP|L|2|0|4048524F4551323A52414E474553;",
+            "HROEQUIP|L|2|0|43757272656E742072616E646F6D206F7074696F6E733A;",
+            "HROEQUIP|L|2|0|41544B3A203132;",
+            "HROEQUIP|L|2|0|436F6E666967757265642072616E646F6D206F7074696F6E20736C6F74733A2032;",
+            "HROEQUIP|L|2|0|506F737369626C6520626F6E7573657320286E6F7420612067756172616E7465656420636F6D62696E6174696F6E293A;",
+            "HROEQUIP|L|2|0|41544B3A20333020746F203630;",
+            "HROEQUIP|L|2|0|416C6C2070726576696F75732072616E646F6D206F7074696F6E732077696C6C206265207265706C616365642E;",
+            "HROEQUIP|L|2|0|436F6E73756D65732031206465766963652E;",
+            "HROEQUIP|L|2|0|4048524F4551323A454E44;",
+            "HROEQUIP|I|2|2|450172;",
+            "HROEQUIP|I|2|3|450173;",
+            "HROEQUIP|A|2|1|1|3;",
+            "HROEQUIP|R|2|1|1|43616E63656C;",
+            "HROEQUIP|R|2|1|2|4170706C7920746F204E6562756C612053756974206F66204C75636B;",
+            "HROEQUIP|R|2|1|3|4170706C7920746F204E6562756C612041726D6F72;",
+            "HROEQUIP|E|2|1;"
+        };
+        for(unsigned i=0;i<sizeof(inline_page)/sizeof(inline_page[0]);++i)
+            if(!filtered(sender,receiver,inline_page[i]))return fail("inline preview stream");
+        step_start=GetTickCount();
+        do {pump();Sleep(25);GetClientRect(equipment_,&client);}while((!IsWindowVisible(equipment_)||client.bottom<300)&&GetTickCount()-step_start<3000);
+        if(!IsWindowVisible(equipment_)||client.bottom<300)return fail("inline preview window");
+        UpdateWindow(equipment_);
+        /* Apply before selecting a row must do nothing. */
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-60,client.bottom-22));
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(30,75));
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(30,107));
+        step_start=GetTickCount();do {pump();Sleep(25);}while(GetTickCount()-step_start<150);
+        queued=0;if(ioctlsocket(sender,FIONREAD,&queued)||queued)return fail("inline selection sent traffic");
+        RECT same;GetClientRect(equipment_,&same);
+        if(!IsWindowVisible(equipment_)||same.right!=client.right||same.bottom!=client.bottom)
+            return fail("inline selection changed window");
+        UpdateWindow(equipment_);
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-60,client.bottom-22));
+        if(!wait_bytes(sender,7))return fail("single Apply response");
+        n=recv(sender,(char*)choose,sizeof(choose),0);
+        const unsigned char expected_inline[]={0xb8,0,0xd2,4,0,0,3};
+        if(n!=7||memcmp(choose,expected_inline,7))return fail("single Apply selected wrong target");
+        /* Direct operation returns the ordinary result, never a second
+           Confirm menu. A second packet must not be sent automatically. */
+        const char* inline_result[]={"HROEQUIP|L|2|0|53756363657373;","HROEQUIP|A|2|2|3|0;","HROEQUIP|E|2|2;"};
+        for(unsigned i=0;i<sizeof(inline_result)/sizeof(inline_result[0]);++i)
+            if(!filtered(sender,receiver,inline_result[i]))return fail("inline result stream");
+        step_start=GetTickCount();
+        do {pump();Sleep(25);GetClientRect(equipment_,&client);}while(client.bottom>200&&GetTickCount()-step_start<3000);
+        queued=0;if(ioctlsocket(sender,FIONREAD,&queued)||queued||client.bottom>200)
+            return fail("unexpected inline second action");
+        UpdateWindow(equipment_);
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-18,15));
+        if(!wait_bytes(sender,6))return fail("inline result close");
+        n=recv(sender,(char*)choose,sizeof(choose),0);
+        if(n!=6||memcmp(choose,expected_close,6))return fail("inline result close packet");
+        step_start=GetTickCount();do {pump();Sleep(25);}while(IsWindowVisible(equipment_)&&GetTickCount()-step_start<3000);
+        if(IsWindowVisible(equipment_))return fail("inline result did not close");
+        /* Ordinary visual menus retain native titlebar cancellation;
+           there is no footer Cancel button anymore. */
+        const char* reopen[]={"HROEQUIP|B|3|1234|2;","HROEQUIP|A|3|1|1|2;",
+            "HROEQUIP|R|3|1|1|43616E63656C;","HROEQUIP|R|3|1|2|4E6562756C61;","HROEQUIP|E|3|1;"};
+        for(unsigned i=0;i<sizeof(reopen)/sizeof(reopen[0]);++i)
+            if(!filtered(sender,receiver,reopen[i]))return fail("reopen equipment menu");
+        step_start=GetTickCount();do {pump();Sleep(25);}while(!IsWindowVisible(equipment_)&&GetTickCount()-step_start<3000);
+        if(!IsWindowVisible(equipment_))return fail("reopened equipment window");
+        GetClientRect(equipment_,&client);UpdateWindow(equipment_);
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-18,15));
+        if(!wait_bytes(sender,7))return fail("equipment cancel response");
+        n=recv(sender,(char*)choose,sizeof(choose),0);
+        const unsigned char expected_cancel[]={0xb8,0,0xd2,4,0,0,255};
+        if(n!=7||memcmp(choose,expected_cancel,7))return fail("equipment cancel packet");
+        step_start=GetTickCount();do {pump();Sleep(25);}while(IsWindowVisible(equipment_)&&GetTickCount()-step_start<3000);
+        if(IsWindowVisible(equipment_))return fail("cancel did not close");
+        puts("PASS: actual equipment window preserves legacy confirmation and one-window YAML preview; only Apply sends the selected target, X cancels.");
     } else puts("Equipment GUI click skipped: runner did not grant foreground visibility.");
     puts("PASS: actual equipment control records, passive login, and ordinary bytes preserved.");
     closesocket(sender); closesocket(receiver); closesocket(listener);

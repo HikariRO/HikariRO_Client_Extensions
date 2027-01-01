@@ -2,7 +2,7 @@
 
 Paired test branches: emulator `hro_endgame_equipment_qol`, extensions
 `hro_equipment_enhancement_ui`. The client extension resource version is
-27.3.2.0. The installed 20250604 client and its existing itemInfo / GRFs
+27.3.3.0. The installed 20250604 client and its existing itemInfo / GRFs
 provide item icons. No EXE, GRF, Lua/LUB or item DB changes are required.
 
 ## Architecture
@@ -45,15 +45,26 @@ unrelated traffic. The window does not infer a player's entitlement.
 
 The current implementation uses an independent owned Win32 window with a
 compact scrollable equipment/choice view and details pane. Literal iconless
-Cancel rows are hidden; the footer Cancel and titlebar X use native menu
-cancellation. A binary Confirm/Cancel or Apply/Cancel menu is presented as
+Cancel rows are hidden; the titlebar X is the sole cancellation control.
+The footer contains only the main action. A binary Confirm/Cancel or Apply/Cancel menu is presented as
 one direct confirmation button, keeping the server-provided ordinal. All
 other choices (including page navigation) keep their original ordinals.
-Result panels use a smaller size and details use wrapped-text heights. It uses existing local
-icons and readable fallbacks, not the native client enchant/Lapine LUA. The
-read-only YAML Lapine preview shows current options and configured ranges
-from the actual group; entries beyond the first 24 distinct possibilities
-are summarized. Probabilities are not inferred from relative weights.
+Result panels use a smaller size and details use wrapped-text heights.
+
+The single-window YAML Lapine test is enabled with `@hroequipui on preview`.
+The script advertises direct Apply rows and a common read-only YAML preview
+using reserved, hex-encoded L/T sentinels. Equipment selection is local,
+shows the server's actual possible result ranges and consumes nothing.
+Only Apply sends the original server ordinal; the script revalidates the
+original identity/rules token and executes its existing transaction. Page
+navigation does not apply an item. The old `@hroequipui on` flow remains
+available for older test DLLs. Missing preview metadata disables Apply.
+Fixed Lapines and multi-stage enchantment menus retain their existing flow.
+No automatic packet is sent at login, during selection or after Apply. It uses existing local
+icons and readable fallbacks, not the native client enchant/Lapine LUA. The legacy confirmation shows current options and configured ranges from
+the actual group. Inline mode deliberately shows the shared possible ranges,
+not the representative equipment's old options. Entries beyond the first
+24 distinct possibilities are summarized. Probabilities are not inferred from relative weights.
 
 ## Deploy and test
 
@@ -66,9 +77,9 @@ are summarized. Probabilities are not inferred from relative weights.
    DLL and replace it beside raghikari.exe with the game closed.
 3. Relog and wait at least ten seconds. Confirm no disconnect, no
    automatic visual window, and normal inventory/Attendance use. Check
-   the existing item or NPC in classic mode first. Type `@hroequipui on`
-   while not interacting with an NPC, then reopen the item or NPC to test
-   the visual renderer. `@hroequipui off` restores classic menus for
+   the existing item or NPC in classic mode first. Type `@hroequipui on preview` with DLL 27.3.3.0 while not interacting with
+   an NPC, then reopen the YAML Lapine item to test the single-window flow.
+   Use `@hroequipui on` to test the previous visual flow. `@hroequipui off` restores classic menus for
    this login. If a graphical offer has timed out, wait for the server NPC
    timeout or relog before reopening.
 4. Test Infinity Star Essence 108675: menu, page changes, item identity,

@@ -59,8 +59,71 @@ static void presentation_test(void) {
 	assert(!layout.count&&!layout.confirm&&hro_eq_reply(&view,0,packet)==6&&packet[0]==0x46);
 	puts("Equipment presentation: hidden cancel commands, original ordinals, direct confirm and close passed.");
 }
+static void inline_preview_test(void) {
+	HroEqWire wire={0};HroEqPresentation layout;unsigned char packet[7];
+	memset(&state,0,sizeof(state));published=new_sessions=0;
+	const char* records[]={
+		"B|10|1234|2",
+		"K|10",
+		"L|10|0|4048524F4551323A424547494E",
+		"L|10|0|4048524F4551323A52414E474553",
+		"L|10|0|43757272656E742072616E646F6D206F7074696F6E733A",
+		"L|10|0|41544B3A203132",
+		"L|10|0|436F6E666967757265642072616E646F6D206F7074696F6E20736C6F74733A2032",
+		"L|10|0|506F737369626C6520626F6E7573657320286E6F7420612067756172616E7465656420636F6D62696E6174696F6E293A",
+		"L|10|0|41544B3A20333020746F203630",
+		"L|10|0|416C6C2070726576696F75732072616E646F6D206F7074696F6E732077696C6C206265207265706C616365642E",
+		"L|10|0|436F6E73756D65732031206465766963652E",
+		"L|10|0|4048524F4551323A454E44",
+		"I|10|2|450172",
+		"I|10|3|450173",
+		"A|10|1|1|4",
+		"R|10|1|1|43616E63656C",
+		"R|10|1|2|4170706C7920746F204E6562756C612053756974206F66204C75636B",
+		"R|10|1|3|4170706C7920746F204E6562756C612041726D6F72",
+		"R|10|1|4|4E6578742070616765",
+		"E|10|1"
+	};
+	for(size_t i=0;i<sizeof(records)/sizeof(records[0]);++i)emit(&wire,records[i]);
+	assert(published==1&&state.work.inline_ready&&state.work.line_count==5);
+	assert(!strcmp(state.work.lines[0].text,"Configured random option slots: 2"));
+	assert(!strcmp(state.work.lines[2].text,"ATK: 30 to 60"));
+	assert(!strcmp(state.work.lines[4].text,"Consumes 1 device."));
+	hro_eq_present(&state.work,&layout);
+	assert(layout.direct&&layout.count==3&&!layout.confirm);
+	assert(!strcmp(hro_eq_visible_label(&state.work.rows[1],&layout),"Nebula Suit of Luck"));
+	assert(!hro_eq_primary_choice(&state.work,&layout,-1));
+	assert(hro_eq_primary_choice(&state.work,&layout,0)==2);
+	assert(hro_eq_primary_choice(&state.work,&layout,1)==3);
+	assert(!hro_eq_primary_choice(&state.work,&layout,2));
+	assert(hro_eq_navigation_choice(&state.work,&layout,2)==4);
+	assert(hro_eq_reply(&state.work,hro_eq_primary_choice(&state.work,&layout,1),packet)==7&&packet[6]==3);
+	hro_eq_after_reply(&state);
+	assert(!state.work.inline_ready&&!state.preview_phase);
+	const char* bad[]={
+		"K|10",
+		"L|10|0|4048524F4551323A424547494E",
+		"L|10|0|4048524F4551323A52414E474553",
+		"L|10|0|43757272656E742072616E646F6D206F7074696F6E733A",
+		"L|10|0|4048524F4551323A454E44",
+		"I|10|2|450172",
+		"A|10|2|1|2",
+		"R|10|2|1|43616E63656C",
+		"R|10|2|2|4170706C7920746F204E6562756C612053756974206F66204C75636B",
+		"E|10|2"
+	};
+	for(size_t i=0;i<sizeof(bad)/sizeof(bad[0]);++i)emit(&wire,bad[i]);
+	assert(published==2&&!state.work.inline_ready);
+	hro_eq_present(&state.work,&layout);assert(layout.direct&&!hro_eq_primary_choice(&state.work,&layout,0));
+	/* Even a direct row missing its icon/metadata must never silently
+	 * degrade into the old generic Select action. */
+	state.work.rows[1].item=0;state.work.inline_ready=1;
+	hro_eq_present(&state.work,&layout);assert(layout.direct&&!hro_eq_primary_choice(&state.work,&layout,0));
+	memset(&state,0,sizeof(state));published=new_sessions=0;
+	puts("Equipment inline preview: shared YAML ranges, original ordinals, local selection, pagination and fail-closed preview passed.");
+}
 int main(void) {
-	presentation_test();
+	presentation_test();inline_preview_test();
 	HroEqWire wire={0};unsigned char raw[96];
 	/* Old login probes and incomplete/malformed begin records must do nothing. */
 	emit(&wire,"H|12345678|474D2049636869676F");
