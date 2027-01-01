@@ -165,7 +165,7 @@ static void equip_draw(HDC dc,RECT r) {
 	equip_fill(dc,header,RGB(36,74,96));
 	HFONT old=(HFONT)SelectObject(dc,(HFONT)GetStockObject(DEFAULT_GUI_FONT));
 	RECT title={13,0,r.right-48,EQ_HEADER};
-	equip_text(dc,title,equip_view_.kind==2?"HikariRO / Lapine":"HikariRO / Enchant",
+	equip_text(dc,title,equip_view_.kind==2?"Lapine":"Enchant",
 		RGB(255,255,255),DT_LEFT|DT_SINGLELINE|DT_VCENTER);
 	SetRect(&equip_close_rect_,r.right-35,3,r.right-4,EQ_HEADER-3);
 	HPEN close_pen=CreatePen(PS_SOLID,1,equip_can_close()?RGB(255,255,255):RGB(119,153,169));

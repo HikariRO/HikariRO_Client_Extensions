@@ -1,5 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
+#ifdef _MSC_VER
+#pragma comment(lib,"shell32.lib")
+#endif
 #include <winsock2.h>
 #include <tlhelp32.h>
 #include <stdint.h>
@@ -1435,8 +1439,20 @@ static BOOL same_grf_path(const BYTE* entry, int length, const char* wanted) {
 	return TRUE;
 }
 
-static BOOL load_file_from_grf(const char* grf_path, const char* wanted, BYTE** output, DWORD* output_size) {
-	*output = NULL; *output_size = 0;
+typedef struct HroGrfRequest {
+    const char* path;
+    BYTE* bytes;
+    DWORD size;
+    int seen, length;
+} HroGrfRequest;
+
+/* One table inflate and scan per archive, whether reading one resource or
+ * an entire Attendance catalogue. Each request owns its decoded bytes. */
+static BOOL load_files_from_grf(const char* grf_path, HroGrfRequest* requests, int request_count) {
+    for (int k=0;k<request_count;++k) {
+        requests[k].seen=0;
+        requests[k].length=requests[k].path?lstrlenA(requests[k].path):0;
+    }
 	HANDLE file = CreateFileA(grf_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
 		NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (file == INVALID_HANDLE_VALUE) return FALSE;
@@ -1462,8 +1478,11 @@ static BOOL load_file_from_grf(const char* grf_path, const char* wanted, BYTE** 
 	}
 	HeapFree(GetProcessHeap(), 0, packed);
 	BOOL result = FALSE;
+    int remaining=0;
+    for (int k=0;k<request_count;++k)
+        if (requests[k].length && !requests[k].bytes) ++remaining;
 	DWORD p = 0;
-	for (DWORD i = 0; i < file_count && p < table_size; ++i) {
+	for (DWORD i = 0; i < file_count && p < table_size && remaining; ++i) {
 		DWORD name_start = p;
 		while (p < table_size && table[p]) ++p;
 		if (p >= table_size || table_size - p - 1 < 17) break;
@@ -1473,22 +1492,33 @@ static BOOL load_file_from_grf(const char* grf_path, const char* wanted, BYTE** 
 		DWORD real_size = read_u32(table + p); p += 4;
 		BYTE type = table[p++];
 		uint64_t data_offset = (uint64_t)read_u32(table + p) + 46; p += 4;
-		if (!(type & 1) || !same_grf_path(table + name_start, name_length, wanted)) continue;
-		if (!hro_grf_entry_valid(file_size, data_offset, compressed, aligned, real_size, type)) break;
-		BYTE* source = (BYTE*)HeapAlloc(GetProcessHeap(), 0, aligned);
-		BYTE* decoded = (BYTE*)HeapAlloc(GetProcessHeap(), 0, real_size + 1);
-		if (source && decoded && read_at(file, data_offset, source, aligned)) {
-			BOOL ok = real_size == compressed ? (memcpy(decoded, source, real_size), TRUE) :
-				grf_uncompress(decoded, real_size, source, compressed);
-			if (ok) { decoded[real_size] = 0; *output = decoded; *output_size = real_size; decoded = NULL; result = TRUE; }
-		}
-		if (source) HeapFree(GetProcessHeap(), 0, source);
-		if (decoded) HeapFree(GetProcessHeap(), 0, decoded);
-		break;
-	}
+        if (!(type & 1)) continue;
+        for (int k=0;k<request_count;++k) {
+            HroGrfRequest* r=&requests[k];
+            if (r->seen || r->bytes || !r->length || r->length!=name_length ||
+                !same_grf_path(table+name_start,name_length,r->path)) continue;
+            r->seen=1; --remaining;
+            if (!hro_grf_entry_valid(file_size,data_offset,compressed,aligned,real_size,type)) continue;
+            BYTE* source=(BYTE*)HeapAlloc(GetProcessHeap(),0,aligned);
+            BYTE* decoded=(BYTE*)HeapAlloc(GetProcessHeap(),0,real_size+1);
+            if (source && decoded && read_at(file,data_offset,source,aligned)) {
+                BOOL ok=real_size==compressed?(memcpy(decoded,source,real_size),TRUE):
+                    grf_uncompress(decoded,real_size,source,compressed);
+                if (ok) { decoded[real_size]=0; r->bytes=decoded; r->size=real_size; decoded=NULL; result=TRUE; }
+            }
+            if (source) HeapFree(GetProcessHeap(),0,source);
+            if (decoded) HeapFree(GetProcessHeap(),0,decoded);
+        }
+    }
 	HeapFree(GetProcessHeap(), 0, table);
 	CloseHandle(file);
 	return result;
+}
+
+static BOOL load_file_from_grf(const char* grf_path,const char* wanted,BYTE** output,DWORD* output_size) {
+    HroGrfRequest request={0}; request.path=wanted;
+    BOOL ok=load_files_from_grf(grf_path,&request,1);
+    *output=request.bytes; *output_size=request.size; return ok;
 }
 
 static BOOL client_root(char* root) {
@@ -1543,6 +1573,49 @@ static HBITMAP load_client_bitmap(const char* wanted) {
 	HBITMAP result = bitmap_from_memory(bytes, size);
 	HeapFree(GetProcessHeap(), 0, bytes);
 	return result;
+}
+
+/* Attendance-only batched bitmap lookup. Same loose-file and DATA.ini
+ * precedence, same bounds/bitmap checks; no shared mutable archive state. */
+#define HRO_BITMAP_BATCH_MAX 33
+typedef struct HroBitmapRequest { char path[320]; HBITMAP bitmap; } HroBitmapRequest;
+static void load_bitmap_batch(HroBitmapRequest* wanted,int count) {
+    if (count<1 || count>HRO_BITMAP_BATCH_MAX) return;
+    char root[MAX_PATH],path[MAX_PATH],grf_name[MAX_PATH];
+    if (!client_root(root)) return;
+    HroGrfRequest requests[HRO_BITMAP_BATCH_MAX]={0};
+    for (int k=0;k<count;++k) {
+        if (!wanted[k].path[0] || !hro_relative_path(wanted[k].path,1)) continue;
+        requests[k].path=wanted[k].path;
+        if (!hro_join(path,sizeof(path),root,wanted[k].path,"")) continue;
+        HANDLE loose=CreateFileA(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+            NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+        if (loose==INVALID_HANDLE_VALUE) continue;
+        uint64_t size=0;
+        BYTE* data=file_length(loose,&size)&&size&&size<=64u*1024u*1024u?
+            (BYTE*)HeapAlloc(GetProcessHeap(),0,(SIZE_T)size):NULL;
+        if (data && read_at(loose,0,data,(DWORD)size)) wanted[k].bitmap=bitmap_from_memory(data,(DWORD)size);
+        if (data) HeapFree(GetProcessHeap(),0,data);
+        CloseHandle(loose);
+        if (wanted[k].bitmap) requests[k].path=NULL;
+    }
+    if (!hro_join(path,sizeof(path),root,"DATA.ini","")) return;
+    for (int index=0;index<32;++index) {
+        int pending=0; for(int k=0;k<count;++k) if(requests[k].path) ++pending;
+        if (!pending) break;
+        char key[16],archive[MAX_PATH]; wsprintfA(key,"%d",index);
+        DWORD length=GetPrivateProfileStringA("Data",key,"",grf_name,sizeof(grf_name),path);
+        if (!length) break;
+        if (length>=sizeof(grf_name)-1 || !hro_relative_path(grf_name,1) ||
+            !hro_join(archive,sizeof(archive),root,grf_name,"")) continue;
+        load_files_from_grf(archive,requests,count);
+        for (int k=0;k<count;++k) {
+            if (!requests[k].bytes) continue;
+            wanted[k].bitmap=bitmap_from_memory(requests[k].bytes,requests[k].size);
+            HeapFree(GetProcessHeap(),0,requests[k].bytes); requests[k].bytes=NULL;
+            if (wanted[k].bitmap) requests[k].path=NULL;
+        }
+    }
 }
 
 static HBITMAP load_named_bitmap(const char* prefix, const char* name, const char* suffix) {
@@ -1880,28 +1953,82 @@ static BOOL find_equipment_item_name(uint32_t id,char* output,int output_length)
 		english_item_info_table_size_,id,output,(size_t)output_length);
 }
 
-static BOOL find_daily_item_description(uint32_t id, char* output, int output_length) {
-	load_english_item_info();
-	if (hro_preview_lua_description((const char*)english_item_info_table_,
-		english_item_info_table_size_, id, output, (size_t)output_length)) return TRUE;
-	/* Retain the previous local-text lookup for formats the richer
-	 * non-executing reader does not support. */
-	if (find_item_description_lua((int)id, output, output_length)) return TRUE;
-	return find_legacy_item_description((int)id, output, output_length, TRUE);
+static BYTE* preview_config_;
+static DWORD preview_config_size_;
+static BYTE* preview_custom_;
+static DWORD preview_custom_size_;
+static int preview_config_attempted_;
+static void load_preview_config(void) {
+    if (preview_config_attempted_) return;
+    preview_config_attempted_=1;
+    load_client_file("SystemEN\\itemInfo.lua",&preview_config_,&preview_config_size_);
+    load_client_file("SystemEN\\itemInfo_C.lua",&preview_custom_,&preview_custom_size_);
+}
+static int preview_custom_table(const char* key,const char** data,size_t* size) {
+    if (!preview_custom_) return 0;
+    const char* p=(const char*)preview_custom_, *end=p+preview_custom_size_;
+    const char* table=hro_preview_assignment(p,end,key);
+    const char* stop=hro_preview_table_end(table,end);
+    if (!stop) return 0;
+    *data=table; *size=(size_t)(stop-table+1); return 1;
+}
+static BOOL find_daily_item_description(uint32_t id,char* output,int output_length,char* server,size_t server_cap,int* custom) {
+    load_english_item_info(); load_preview_config();
+    const char* source=NULL; size_t size=0;
+    const char* imported=NULL; size_t imported_size=0;
+    *custom=0; server[0]=0;
+    /* Match the known client's merge order: overrides always replace,
+     * base/guarded official additions precede new custom entries. */
+    if (preview_custom_table("tbl_override",&imported,&imported_size) &&
+        hro_preview_lua_description(imported,imported_size,id,output,(size_t)output_length)) {
+        source=imported; size=imported_size; *custom=1;
+    } else if (hro_preview_lua_description((const char*)english_item_info_table_,
+        english_item_info_table_size_,id,output,(size_t)output_length)) {
+        source=(const char*)english_item_info_table_; size=english_item_info_table_size_;
+    } else if (hro_preview_lua_description((const char*)preview_config_,preview_config_size_,
+        id,output,(size_t)output_length)) {
+        source=(const char*)preview_config_; size=preview_config_size_;
+    } else if (preview_custom_table("tbl_custom",&imported,&imported_size) &&
+        hro_preview_lua_description(imported,imported_size,id,output,(size_t)output_length)) {
+        source=imported; size=imported_size; *custom=1;
+    }
+    if (source) {
+        char flag[8];
+        hro_preview_lua_field(source,size,id,"Server",0,server,server_cap);
+        if (hro_preview_lua_field(source,size,id,"Custom",2,flag,sizeof(flag))) *custom=1;
+        if (!*custom && preview_custom_table("tbl_custom",&imported,&imported_size) &&
+            hro_preview_lua_name(imported,imported_size,id,flag,sizeof(flag))) *custom=1;
+        return TRUE;
+    }
+    /* Legacy description fallback; no invented database if metadata is absent. */
+    if (find_item_description_lua((int)id,output,output_length)) {
+        hro_preview_lua_field((const char*)english_item_info_table_,english_item_info_table_size_,
+            id,"Server",0,server,server_cap);
+        char flag[8];
+        *custom=hro_preview_lua_field((const char*)english_item_info_table_,english_item_info_table_size_,
+            id,"Custom",2,flag,sizeof(flag));
+        return TRUE;
+    }
+    return find_legacy_item_description((int)id,output,output_length,TRUE);
 }
 
-static HBITMAP load_item_image(int item_id, const char* fallback_resource) {
+static BOOL build_item_image_path(int item_id,const char* fallback_resource,char* path,size_t cap) {
 	char resource_utf8[128] = {0}, resource[256] = {0};
 	if (!find_item_resource(item_id, resource_utf8, sizeof(resource_utf8)) &&
-		!hro_join(resource_utf8, sizeof(resource_utf8), "", fallback_resource ? fallback_resource : "", "")) return NULL;
-	if (!hro_relative_path(resource_utf8, 0)) return NULL;
+		!hro_join(resource_utf8, sizeof(resource_utf8), "", fallback_resource ? fallback_resource : "", "")) return FALSE;
+	if (!hro_relative_path(resource_utf8, 0)) return FALSE;
 	WCHAR wide_resource[128];
 	BOOL substituted = FALSE;
 	if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, resource_utf8, -1, wide_resource, 128) ||
 		!WideCharToMultiByte(949, WC_NO_BEST_FIT_CHARS, wide_resource, -1, resource, sizeof(resource), NULL, &substituted) || substituted) {
-		if (!hro_join(resource, sizeof(resource), "", resource_utf8, "")) return NULL;
+		if (!hro_join(resource, sizeof(resource), "", resource_utf8, "")) return FALSE;
 	}
-	return load_named_bitmap("data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\item\\", resource, ".bmp");
+	return hro_relative_path(resource,0) && hro_join(path,cap,"data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\item\\",resource,".bmp");
+}
+
+static HBITMAP load_item_image(int item_id,const char* fallback_resource) {
+    char path[320];
+    return build_item_image_path(item_id,fallback_resource,path,sizeof(path))?load_client_bitmap(path):NULL;
 }
 
 static void draw_item_image(HDC dc, RECT area, HBITMAP* image, int* attempted, int item_id, const char* resource_name) {
@@ -3244,7 +3371,7 @@ static DWORD WINAPI hud_thread(void* unused) {
 	daily_class.hCursor = LoadCursor(NULL, IDC_ARROW);
 	daily_class.lpszClassName = "HRODailyAttendance";
 	RegisterClassA(&daily_class);
-	daily_window_ = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOPMOST,
+	daily_window_ = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
 		daily_class.lpszClassName, "Daily Attendance", WS_POPUP, 0, 0, DAILY_W, DAILY_H,
 		game_, NULL, daily_class.hInstance, NULL);
 	if (daily_window_) {
@@ -3258,7 +3385,7 @@ static DWORD WINAPI hud_thread(void* unused) {
 	info_class.lpszClassName = "HRODailyItemInformation";
 	RegisterClassA(&info_class);
 	if (daily_window_) {
-		daily_info_window_ = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOPMOST,
+		daily_info_window_ = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
 			info_class.lpszClassName, "Item Information", WS_POPUP, 0, 0, DAILY_INFO_W, DAILY_INFO_H,
 			daily_window_, NULL, info_class.hInstance, NULL);
 		if (daily_info_window_) SetLayeredWindowAttributes(daily_info_window_, 0, 255, LWA_ALPHA);

@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static HWND owner_,equipment_,info_;
+static HWND owner_,equipment_,info_,attendance_;
 static unsigned seen_;
 static const char* classes[] = {
     "HROFishingHUD", "HROFishingAlbum", "HROCardAlbum", "HROCookingBook",
@@ -23,6 +23,7 @@ static BOOL CALLBACK find_extension_windows(HWND window, LPARAM unused) {
     if (!GetClassNameA(window, name, sizeof(name))) return TRUE;
     if (!strcmp(name,"HROEquipmentEnhancement")) equipment_=window;
     if (!strcmp(name,"HRODailyItemInformation")) info_=window;
+    if (!strcmp(name,"HRODailyAttendance")) attendance_=window;
     for (unsigned i=0; i<sizeof(classes)/sizeof(classes[0]); ++i)
         if (!strcmp(name, classes[i])) seen_ |= 1u << i;
     return TRUE;
@@ -175,6 +176,36 @@ int main(void) {
         if(!filtered(sender,receiver,markers[i])) return fail("control-frame suppression");
         pump();
     }
+    /* Attendance and its shared description must use owned non-topmost
+       windows, like equipment. A focus change is not a logical close. */
+    SetForegroundWindow(owner_);
+    DWORD daily_start=GetTickCount();
+    do {pump();Sleep(25);} while(!IsWindowVisible(attendance_)&&GetTickCount()-daily_start<3000);
+    if(!IsWindowVisible(attendance_) || GetWindow(attendance_,GW_OWNER)!=owner_ ||
+        (GetWindowLongPtrA(attendance_,GWL_EXSTYLE)&WS_EX_TOPMOST))
+        return fail("Attendance visible owned non-topmost");
+    RECT daily_area;GetClientRect(attendance_,&daily_area);UpdateWindow(attendance_);
+    SendMessageA(attendance_,WM_RBUTTONUP,0,MAKELPARAM(daily_area.right*40/526,daily_area.bottom*95/384));
+    daily_start=GetTickCount();
+    do {pump();Sleep(25);}while(!IsWindowVisible(info_)&&GetTickCount()-daily_start<3000);
+    if(!IsWindowVisible(info_)||GetWindow(info_,GW_OWNER)!=attendance_||
+        (GetWindowLongPtrA(info_,GWL_EXSTYLE)&WS_EX_TOPMOST))return fail("Attendance item viewer ownership");
+    HWND daily_other=CreateWindowExA(0,"STATIC","Attendance focus fixture",WS_OVERLAPPEDWINDOW|WS_VISIBLE,
+        720,40,200,180,NULL,NULL,GetModuleHandleA(NULL),NULL);
+    if(!daily_other)return fail("Attendance focus fixture");
+    SetForegroundWindow(daily_other);
+    daily_start=GetTickCount();do {pump();Sleep(25);}while(GetTickCount()-daily_start<500);
+    if(!IsWindowVisible(attendance_)||!IsWindowVisible(info_))return fail("Attendance focus loss");
+    DestroyWindow(daily_other);
+    ShowWindow(owner_,SW_MINIMIZE);
+    daily_start=GetTickCount();do {pump();Sleep(25);}while(IsWindowVisible(attendance_)&&GetTickCount()-daily_start<3000);
+    if(IsWindowVisible(attendance_)||IsWindowVisible(info_))return fail("Attendance minimized");
+    ShowWindow(owner_,SW_RESTORE);SetForegroundWindow(owner_);
+    daily_start=GetTickCount();do {pump();Sleep(25);}while((!IsWindowVisible(attendance_)||!IsWindowVisible(info_))&&GetTickCount()-daily_start<3000);
+    if(!IsWindowVisible(attendance_)||!IsWindowVisible(info_))return fail("Attendance restore");
+    SendMessageA(attendance_,WM_CLOSE,0,0);
+    if(IsWindowVisible(attendance_)||IsWindowVisible(info_))return fail("Attendance close");
+    puts("PASS: Attendance and item viewer are owned non-topmost windows, persist through focus changes, minimize/restore and close together.");
     /* Legacy fishing HUD hides the text in-place, not the whole chat frame. */
     char fishing[128], actual[128];
     int bytes=frame(fishing,"HROFISH|1|10|20|30|0|1|0|100|0;");

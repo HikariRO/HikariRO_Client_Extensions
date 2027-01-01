@@ -9,6 +9,9 @@
 
 #define HRO_PREVIEW_CAP 8192
 #define HRO_PREVIEW_NAV_MAX 32
+#define HRO_PREVIEW_URL_BASE 64
+#define HRO_PREVIEW_URL_MAX 16
+#define HRO_PREVIEW_URL_CAP 512
 #define HRO_PREVIEW_DEFAULT 0x24303fu
 
 static int hro_preview_space(char c) {
@@ -85,6 +88,19 @@ static int hro_preview_lua_field(const char* data, size_t size,
         q=hro_preview_skip(q,end);
         if (q>=end || *q++!='=') continue;
         q=hro_preview_skip(q,end);
+        /* Root itemInfo may provide a guarded fallback: tbl[id] = tbl[id] or {...}. */
+        if (end-q>=4 && !memcmp(q,"tbl[",4)) {
+            const char* r=q+4; uint32_t rhs=0; int valid=0;
+            while (r<end && *r>='0' && *r<='9') {
+                unsigned d=(unsigned)(*r++-'0');
+                if (rhs>(UINT32_MAX-d)/10u) { valid=0; break; }
+                rhs=rhs*10u+d; valid=1;
+            }
+            if (!valid || rhs!=wanted || r>=end || *r++!=']') continue;
+            r=hro_preview_skip(r,end);
+            if (end-r<2 || memcmp(r,"or",2)) continue;
+            q=hro_preview_skip(r+2,end);
+        }
         if (q>=end || *q++!='{') continue;
         int depth=1;
         while (q<end && depth) {
@@ -104,6 +120,13 @@ static int hro_preview_lua_field(const char* data, size_t size,
                 q=hro_preview_skip(q,end);
                 if (q>=end || *q++!='=') return 0;
                 q=hro_preview_skip(q,end);
+                if (table==2) {
+                    if (end-q>=4 && !memcmp(q,"true",4) &&
+                        (q+4==end || hro_preview_space(q[4]) || q[4]==',' || q[4]=='}') && cap>=5) {
+                        memcpy(out,"true",5); return 1;
+                    }
+                    return 0;
+                }
                 if (!table) {
                     if (q>=end || (*q!='"' && *q!='\'')) return 0;
                     size_t used=0;
@@ -148,7 +171,8 @@ typedef struct HroPreviewText {
     uint32_t color[HRO_PREVIEW_CAP]; /* RGB, not COLORREF */
     unsigned char link[HRO_PREVIEW_CAP]; /* 1-based; zero = plain text */
     HroPreviewNav nav[HRO_PREVIEW_NAV_MAX];
-    size_t count, nav_count;
+    wchar_t urls[HRO_PREVIEW_URL_MAX][HRO_PREVIEW_URL_CAP];
+    size_t count, nav_count, url_count;
 } HroPreviewText;
 
 static int hro_preview_hex(wchar_t c) {
@@ -194,6 +218,24 @@ static int hro_preview_nav(const wchar_t* p, const wchar_t* end, HroPreviewNav* 
     nav->x=xy[0]; nav->y=xy[1];
     return 1;
 }
+/* Only explicit HTTP(S) links from installed data may be activated. */
+static int hro_preview_url(const wchar_t* p,const wchar_t* end,wchar_t* out) {
+    size_t n=(size_t)(end-p), prefix=0;
+    if (n>=8 && !wcsncmp(p,L"https://",8)) prefix=8;
+    else if (n>=7 && !wcsncmp(p,L"http://",7)) prefix=7;
+    if (!prefix || n<=prefix || n>=HRO_PREVIEW_URL_CAP) return 0;
+    size_t i=prefix;
+    while (i<n && p[i]!=L'/' && p[i]!=L'?' && p[i]!=L'#') {
+        wchar_t c=p[i++];
+        if (!((c>=L'a'&&c<=L'z') || (c>=L'A'&&c<=L'Z') ||
+              (c>=L'0'&&c<=L'9') || c==L'.'||c==L'-'||c==L':')) return 0;
+    }
+    if (i==prefix || p[prefix]==L'.' || p[prefix]==L':') return 0;
+    for (i=prefix;i<n;++i)
+        if (p[i]<=L' ' || p[i]>=127 || p[i]==L'\\' || p[i]==L'"' || p[i]==L'\'' ||
+            p[i]==L'<' || p[i]==L'>') return 0;
+    wmemcpy(out,p,n); out[n]=0; return 1;
+}
 static void hro_preview_append(HroPreviewText* out, wchar_t c, uint32_t rgb, unsigned char link) {
     if (out->count+1>=HRO_PREVIEW_CAP) return;
     size_t i=out->count++;
@@ -215,6 +257,22 @@ static void hro_preview_parse(const wchar_t* input, HroPreviewText* out) {
     for (const wchar_t* p=input;*p && out->count+1<HRO_PREVIEW_CAP;) {
         uint32_t next;
         if (hro_preview_color(p,&next)) { rgb=next; p+=7; continue; }
+        if (wcsncmp(p,L"<URL>",5)==0) {
+            p+=5;
+            const wchar_t* close=wcsstr(p,L"</URL>");
+            const wchar_t* info=wcsstr(p,L"<INFO>");
+            if (close && info && info<close) {
+                const wchar_t* end=wcsstr(info+6,L"</INFO>");
+                unsigned char link=0;
+                if (end && end+7==close && out->url_count<HRO_PREVIEW_URL_MAX &&
+                    hro_preview_url(info+6,end,out->urls[out->url_count]))
+                    link=(unsigned char)(HRO_PREVIEW_URL_BASE+out->url_count++);
+                hro_preview_label(out,p,info,rgb,link);
+                p=close+6; continue;
+            }
+            if (close) { hro_preview_label(out,p,close,rgb,0); p=close+6; continue; }
+            continue;
+        }
         if (wcsncmp(p,L"<NAVI>",6)==0) {
             p+=6;
             const wchar_t* info=wcsstr(p,L"<INFO>");
@@ -249,6 +307,108 @@ static void hro_preview_parse(const wchar_t* input, HroPreviewText* out) {
         if (skipped) continue;
         if (*p!=L'\r') hro_preview_append(out,*p==L'\t'?L' ':*p,rgb,0);
         ++p;
+    }
+}
+/* Read only literal assignments, skipping quoted text and comments. */
+static const char* hro_preview_assignment(const char* p,const char* end,const char* key) {
+    size_t n=strlen(key);
+    while (p<end) {
+        p=hro_preview_skip(p,end);
+        if (p>=end) break;
+        if (*p=='"' || *p=='\'') {
+            size_t unused=0; p=hro_preview_string(p,end,NULL,0,&unused); continue;
+        }
+        const char* a=p;
+        while (p<end && ((*p>='A'&&*p<='Z')||(*p>='a'&&*p<='z')||
+            (*p>='0'&&*p<='9')||*p=='_')) ++p;
+        if (p==a) { ++p; continue; }
+        if ((size_t)(p-a)!=n || memcmp(a,key,n)) continue;
+        const char* q=hro_preview_skip(p,end);
+        if (q<end && *q=='=') return hro_preview_skip(q+1,end);
+    }
+    return NULL;
+}
+static const char* hro_preview_table_end(const char* p,const char* end) {
+    if (!p || p>=end || *p!='{') return NULL;
+    int depth=1;
+    for (++p;p<end;) {
+        p=hro_preview_skip(p,end);
+        if (p>=end) break;
+        if (*p=='"' || *p=='\'') {
+            size_t unused=0; p=hro_preview_string(p,end,NULL,0,&unused); continue;
+        }
+        if (*p=='{') ++depth;
+        else if (*p=='}' && !--depth) return p;
+        ++p;
+    }
+    return NULL;
+}
+static int hro_preview_literal(const char* p,const char* end,char* out,size_t cap) {
+    if (!p || p>=end || (*p!='"' && *p!='\'') || cap<2) return 0;
+    size_t used=0; const char* q=hro_preview_string(p,end,out,cap,&used);
+    out[used]=0;
+    return used && q>p+1 && q[-1]==*p && used+1<cap;
+}
+static int hro_preview_database(const char* data,size_t n,const char* server,int custom,
+    char* label,size_t label_cap,char* url,size_t url_cap) {
+    if (!data || !n) return 0;
+    const char* end=data+n;
+    const char* enabled=hro_preview_assignment(data,end,custom?"DisplayCustomDB":"DisplayDatabase");
+    if (!enabled || end-enabled<4 || memcmp(enabled,"true",4) ||
+        (end-enabled>4 && !hro_preview_space(enabled[4]) && enabled[4]!='-')) return 0;
+    const char* db=hro_preview_assignment(data,end,"ItemDatabase");
+    const char* db_end=hro_preview_table_end(db,end);
+    if (!db_end) return 0;
+    const char* preferred=custom?"Custom":(server&&*server?server:"Divine-Pride");
+    for (int pass=0;pass<(custom?1:2);++pass) {
+        const char* wanted=pass?"Divine-Pride":preferred;
+        for (const char* p=db+1;p<db_end;) {
+            p=hro_preview_skip(p,db_end);
+            if (p>=db_end) break;
+            if (*p++!='[') continue;
+            p=hro_preview_skip(p,db_end);
+            char name[64]; if (!hro_preview_literal(p,db_end,name,sizeof(name))) continue;
+            size_t unused=0; p=hro_preview_string(p,db_end,NULL,0,&unused);
+            p=hro_preview_skip(p,db_end); if (p>=db_end || *p++!=']') continue;
+            p=hro_preview_skip(p,db_end); if (p>=db_end || *p++!='=') continue;
+            p=hro_preview_skip(p,db_end); const char* stop=hro_preview_table_end(p,db_end);
+            if (!stop) continue;
+            if (!strcmp(name,wanted)) {
+                if (hro_preview_literal(hro_preview_assignment(p,stop,"Name"),stop,label,label_cap) &&
+                    hro_preview_literal(hro_preview_assignment(p,stop,"URL"),stop,url,url_cap)) return 1;
+                return 0;
+            }
+            p=stop+1;
+        }
+    }
+    return 0;
+}
+static void hro_preview_footer(HroPreviewText* out,uint32_t id,const wchar_t* label,const wchar_t* url) {
+    wchar_t number[16],digits[16]; size_t n=0;
+    do { digits[n++]=(wchar_t)(L'0'+id%10u); id/=10u; } while(id);
+    for(size_t i=0;i<n;++i) number[i]=digits[n-1-i];
+    number[n]=0;
+    wchar_t line[32]=L"Item ID: "; wcscat(line,number);
+    int has_id=0;
+    for (const wchar_t* p=out->text;(p=wcsstr(p,line))!=NULL;++p)
+        if ((p==out->text || p[-1]==L'\n') && (p[wcslen(line)]==0 || p[wcslen(line)]==L'\n'))
+            { has_id=1; break; }
+    int add_url=label && *label && url && *url && out->url_count<HRO_PREVIEW_URL_MAX;
+    for (size_t i=0;add_url && i<out->url_count;++i)
+        if (!wcscmp(out->urls[i],url)) add_url=0;
+    if (add_url && !hro_preview_url(url,url+wcslen(url),out->urls[out->url_count])) add_url=0;
+    if (!has_id) {
+        /* Reserve space even if an exceptionally long description was truncated. */
+        if (out->count+64>=HRO_PREVIEW_CAP) { out->count=HRO_PREVIEW_CAP-65; out->text[out->count]=0; }
+        const wchar_t* sep=L"\n________\n";
+        hro_preview_label(out,sep,sep+wcslen(sep),HRO_PREVIEW_DEFAULT,0);
+        hro_preview_label(out,line,line+9,0x0000ccu,0);
+        hro_preview_label(out,number,number+n,HRO_PREVIEW_DEFAULT,0);
+    }
+    if (add_url) {
+        hro_preview_append(out,L'\n',HRO_PREVIEW_DEFAULT,0);
+        unsigned char link=(unsigned char)(HRO_PREVIEW_URL_BASE+out->url_count++);
+        hro_preview_label(out,label,label+wcslen(label),0x0080a0u,link);
     }
 }
 static int hro_preview_separator(const wchar_t* p, size_t n) {

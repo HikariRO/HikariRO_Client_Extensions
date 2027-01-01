@@ -136,3 +136,10 @@ This validates record parsing, ignored legacy probes, fragmented private frame
 suppression (including one-byte receives and malformed prefixes), invalid
 steps, icon associations, grouped equipment/choice isolation and native action packet layout. It does not prove
 Windows hook behavior or a full map-server build.
+
+### Shared item information and Attendance (27.3.8.0)
+
+- The item viewer shows the real item ID, and reads the literal database names, URLs and enable flags from installed `SystemEN/itemInfo.lua`. Official/server-specific and custom entries use the configured database. The extension never executes Lua; only validated explicit HTTP(S) links open on a user click. Navigation links keep their existing clipboard behavior.
+- Attendance and its item viewer are owned non-topmost windows, remain visible when the game loses focus, and hide when the game is minimized or closed.
+- Attendance resolves icons into a bounded batch, scans each GRF directory once per batch in DATA.ini order, and loads images on a worker; the UI publishes results together and retains unchanged icons on reopen. Missing assets still use placeholders.
+- Equipment window titles are simply Enchant and Lapine.
