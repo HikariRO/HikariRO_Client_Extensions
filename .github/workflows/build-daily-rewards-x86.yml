@@ -40,6 +40,13 @@ jobs:
           cl /nologo /std:c11 /W3 tests\equipment_protocol_test.c /Fe:equipment_protocol_test.exe
           if errorlevel 1 exit /b 1
           equipment_protocol_test.exe
+      - name: Test read-only catalogue layout and scrollbar geometry
+        shell: cmd
+        run: |
+          cl /nologo /std:c11 /W3 tests\equipment_catalog_view_test.c /Fe:equipment_catalog_view_test.exe
+          if errorlevel 1 exit /b 1
+          equipment_catalog_view_test.exe
+          if errorlevel 1 exit /b 1
       - name: Test item preview markup
         shell: cmd
         run: |

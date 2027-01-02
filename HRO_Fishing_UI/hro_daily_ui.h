@@ -233,6 +233,8 @@ static HWND daily_info_window_,daily_info_owner_;
 static int daily_info_equipment_;
 static char daily_info_context_[160];
 static int daily_info_open_, daily_info_raise_, daily_info_index_, daily_info_scroll_, daily_info_max_scroll_;
+static int daily_info_scroll_drag_,daily_info_scroll_grab_,daily_info_scroll_visible_;
+static HroScrollModel daily_info_scroll_model_;
 static unsigned long daily_info_generation_;
 static HroDailyReward daily_info_reward_;
 static HroPreviewText daily_info_text_;
@@ -264,6 +266,7 @@ static int daily_info_line_height_;
 
 static void daily_info_clear_contents(int hide) {
     daily_info_open_ = daily_info_raise_ = 0;
+    daily_info_scroll_drag_=0;memset(&daily_info_scroll_model_,0,sizeof(daily_info_scroll_model_));
     if (daily_info_window_) {
         daily_drag_end(daily_info_window_,&daily_info_position_);
         if(hide)ShowWindow(daily_info_window_, SW_HIDE);
@@ -772,9 +775,10 @@ static void daily_info_paint(HDC dc) {
     RECT track={DAILY_INFO_SCROLL_X,DAILY_INFO_TRACK_TOP,DAILY_INFO_SCROLL_X+16,DAILY_INFO_TRACK_BOTTOM};
     daily_bevel(dc,track,RGB(216,228,241),shadow,light);
     int track_height=track.bottom-track.top-2;
-    int thumb_height=daily_info_max_scroll_?track_height*visible/(visible+daily_info_max_scroll_):track_height;
-    if (thumb_height<12) thumb_height=12;
-    int offset=daily_info_max_scroll_?(track_height-thumb_height)*daily_info_scroll_/daily_info_max_scroll_:0;
+    daily_info_scroll_visible_=visible;
+    daily_info_scroll_model_=hro_scroll_model(track_height,height,visible,daily_info_scroll_);
+    int thumb_height=daily_info_scroll_model_.max?daily_info_scroll_model_.thumb_size:track_height;
+    int offset=daily_info_scroll_model_.thumb_start;
     RECT thumb={track.left+1,track.top+1+offset,track.right-1,track.top+1+offset+thumb_height};
     daily_gradient(dc,thumb,light,RGB(167,199,230));
     daily_edges(dc,thumb,light,shadow);
@@ -804,6 +808,7 @@ static LRESULT CALLBACK daily_info_window_proc(HWND window, UINT message, WPARAM
 		daily_info_scroll(-GET_WHEEL_DELTA_WPARAM(w)*36/WHEEL_DELTA); return 0;
 	}
 	if (message == WM_SETCURSOR && LOWORD(l)==HTCLIENT) {
+		if(daily_info_equipment_){SetCursor(hro_overlay_cursor());return TRUE;}
 		POINT cursor; RECT area;
 		GetCursorPos(&cursor); ScreenToClient(window,&cursor); GetClientRect(window,&area);
 		int clickable=0;
@@ -813,6 +818,16 @@ static LRESULT CALLBACK daily_info_window_proc(HWND window, UINT message, WPARAM
 				(daily_info_parent_.valid&&daily_hit(daily_info_back_rect(),x,y));
 		}
 		SetCursor(LoadCursor(NULL,clickable?IDC_HAND:IDC_ARROW)); return TRUE;
+	}
+	if (message == WM_CAPTURECHANGED) {daily_info_scroll_drag_=0;return 0;}
+	if (message == WM_MOUSEMOVE && daily_info_scroll_drag_) {
+		RECT area;GetClientRect(window,&area);
+		if(area.bottom>0){
+			int y=(int)(short)HIWORD(l)*DAILY_INFO_H/area.bottom;
+			int next=hro_scroll_from_thumb(daily_info_scroll_model_,y-DAILY_INFO_TRACK_TOP-1-daily_info_scroll_grab_,daily_info_scroll_);
+			daily_info_scroll(next-daily_info_scroll_);
+		}
+		return 0;
 	}
 	if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_RBUTTONUP) {
 		RECT area; GetClientRect(window,&area);
@@ -826,8 +841,22 @@ static LRESULT CALLBACK daily_info_window_proc(HWND window, UINT message, WPARAM
 				daily_info_activate_link(link);
 			return 0;
 		}
+		if(message==WM_LBUTTONUP&&daily_info_scroll_drag_) {
+			daily_info_scroll_drag_=0;if(GetCapture()==window)ReleaseCapture();return 0;
+		}
 		if (message == WM_LBUTTONDOWN) {
 			daily_info_position_.swallow_up = 0;
+			if(x>=DAILY_INFO_SCROLL_X&&x<DAILY_INFO_SCROLL_X+16&&y>=DAILY_INFO_TRACK_TOP&&y<DAILY_INFO_TRACK_BOTTOM&&daily_info_scroll_model_.max) {
+				int top=DAILY_INFO_TRACK_TOP+1+daily_info_scroll_model_.thumb_start;
+				if(y>=top&&y<top+daily_info_scroll_model_.thumb_size){
+					daily_info_scroll_drag_=1;daily_info_scroll_grab_=y-top;SetCapture(window);
+				}else {
+					daily_info_scroll(y<top?-daily_info_scroll_visible_:daily_info_scroll_visible_);
+					// Consume the release without repeating the track action.
+					daily_info_position_.swallow_up=1;
+				}
+				return 0;
+			}
 			if(!daily_info_parent_.valid||!daily_hit(daily_info_back_rect(),x,y))
 				daily_drag_begin(window,&daily_info_position_,x,y,daily_info_close_rect());
 			return 0;

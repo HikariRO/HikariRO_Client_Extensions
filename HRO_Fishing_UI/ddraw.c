@@ -3307,6 +3307,24 @@ static LRESULT CALLBACK cooking_book_proc(HWND window, UINT message, WPARAM w, L
 	return DefWindowProcA(window, message, w, l);
 }
 
+#include "hro_scroll_model.h"
+static HCURSOR hro_game_cursor_;
+/* The native game may publish a hardware cursor. Reuse its handle only
+ * while it is actually visible over the game; software-rendered cursors
+ * have no native handle and must keep a usable system-arrow fallback. */
+static void hro_observe_game_cursor(void) {
+	if(!IsWindow(game_))return;
+	POINT pt;if(!GetCursorPos(&pt))return;
+	HWND under=WindowFromPoint(pt);
+	if(under!=game_&&!IsChild(game_,under))return;
+	CURSORINFO info={sizeof(info)};
+	if(GetCursorInfo(&info)&&(info.flags&CURSOR_SHOWING)&&info.hCursor)
+		hro_game_cursor_=info.hCursor;
+	else hro_game_cursor_=NULL;
+}
+static HCURSOR hro_overlay_cursor(void) {
+	return hro_game_cursor_?hro_game_cursor_:LoadCursor(NULL,IDC_ARROW);
+}
 #include "hro_daily_ui.h"
 #include "hro_equipment_ui.h"
 
