@@ -1947,12 +1947,6 @@ static BOOL find_item_description(int id, char* output, int output_length) {
 
 /* Attendance uses the installed English description with its formatting intact.
  * The recipe book retains its existing plain-text behavior. */
-static BOOL find_equipment_item_name(uint32_t id,char* output,int output_length) {
-	load_english_item_info();
-	return hro_preview_lua_name((const char*)english_item_info_table_,
-		english_item_info_table_size_,id,output,(size_t)output_length);
-}
-
 static BYTE* preview_config_;
 static DWORD preview_config_size_;
 static BYTE* preview_custom_;
@@ -1971,6 +1965,19 @@ static int preview_custom_table(const char* key,const char** data,size_t* size) 
     const char* stop=hro_preview_table_end(table,end);
     if (!stop) return 0;
     *data=table; *size=(size_t)(stop-table+1); return 1;
+}
+/* Use the same installed itemInfo precedence as the description resolver.
+ * Socketed HikariRO items can be defined only in the custom tables. */
+static BOOL find_equipment_item_name(uint32_t id,char* output,int output_length) {
+    load_english_item_info();load_preview_config();
+    const char* imported=NULL;size_t size=0;
+    return (preview_custom_table("tbl_override",&imported,&size) &&
+        hro_preview_lua_name(imported,size,id,output,(size_t)output_length)) ||
+        hro_preview_lua_name((const char*)english_item_info_table_,
+            english_item_info_table_size_,id,output,(size_t)output_length) ||
+        hro_preview_lua_name((const char*)preview_config_,preview_config_size_,id,output,(size_t)output_length) ||
+        (preview_custom_table("tbl_custom",&imported,&size) &&
+            hro_preview_lua_name(imported,size,id,output,(size_t)output_length));
 }
 static BOOL find_daily_item_description(uint32_t id,char* output,int output_length,char* server,size_t server_cap,int* custom) {
     load_english_item_info(); load_preview_config();

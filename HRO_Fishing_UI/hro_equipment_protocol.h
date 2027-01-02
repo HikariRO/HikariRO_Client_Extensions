@@ -26,6 +26,17 @@ typedef struct HroEqRow { uint32_t item; char text[HRO_EQ_LABEL]; int received; 
 typedef struct HroEqLine { uint32_t item; char text[HRO_EQ_TEXT]; } HroEqLine;
 #define HRO_EQ_PREVIEW_ROWS 32
 typedef struct HroEqRowPreview { uint32_t ordinal,count,gear; HroEqLine lines[HRO_EQ_MAX_LINES]; } HroEqRowPreview;
+#define HRO_EQ_CARD_SLOTS 4
+#define HRO_EQ_OPTION_SLOTS 5
+#define HRO_EQ_BASE_MAX 1024
+typedef struct HroEqBaseInfo { uint32_t item,slots; } HroEqBaseInfo;
+/* An immutable snapshot of the exact equipment row, not the item type.
+ * Optional fields are discarded independently of the action on error. */
+typedef struct HroEqInstance {
+	uint32_t item,slots,refine,grade,special,cards[HRO_EQ_CARD_SLOTS],mask,seen;
+	int received;
+	char options[HRO_EQ_OPTION_SLOTS][HRO_EQ_LABEL];
+} HroEqInstance;
 typedef struct HroEqView {
 	uint32_t serial,npc,kind,step,type,count,line_count;
 	int inline_ready,rows_ready,grouped;
@@ -33,6 +44,9 @@ typedef struct HroEqView {
 	uint32_t catalog_count;
 	int catalog_ready,catalog_auto;
 	HroEqCatalogItem catalog[HRO_EQ_CATALOG_MAX];
+	uint32_t base_count;
+	HroEqBaseInfo base[HRO_EQ_BASE_MAX];
+	HroEqInstance instances[HRO_EQ_MAX_ROWS];
 	HroEqRowPreview previews[HRO_EQ_PREVIEW_ROWS];
 	HroEqRow rows[HRO_EQ_MAX_ROWS];
 	HroEqLine lines[HRO_EQ_MAX_LINES];
@@ -171,6 +185,62 @@ static void hro_eq_catalog_record(HroEqProtocol* state,const char* p) {
 invalid:
 	hro_eq_catalog_invalid(state);
 }
+/* Optional S/V/W records do not participate in selection validation.
+ * A V record binds a snapshot to an ordinal; complete W options must match
+ * its declared mask. Never display partial/mismatched instance details. */
+static int hro_eq_base_slots(const HroEqView* v,uint32_t item) {
+	for(uint32_t i=0;i<v->base_count;++i)
+		if(v->base[i].item==item) return v->base[i].slots<=HRO_EQ_CARD_SLOTS?(int)v->base[i].slots:-1;
+	return -1;
+}
+static const HroEqInstance* hro_eq_instance(const HroEqView* v,uint32_t ordinal,uint32_t item) {
+	if(v->type!=HRO_EQ_MENU||!ordinal||ordinal>v->count)return NULL;
+	const HroEqInstance* d=&v->instances[ordinal-1];
+	return d->received==1&&d->item==item&&d->mask==d->seen?d:NULL;
+}
+static void hro_eq_base_record(HroEqProtocol* state,const char* p) {
+	uint32_t item,slots;
+	HroEqView* v=&state->work;
+	if(state->building||!hro_daily_number(&p,&item,'|')||!item||
+		!hro_daily_number(&p,&slots,0)||slots>HRO_EQ_CARD_SLOTS)return;
+	for(uint32_t i=0;i<v->base_count;++i) {
+		if(v->base[i].item!=item)continue;
+		if(v->base[i].slots!=slots)v->base[i].slots=HRO_EQ_CARD_SLOTS+1;
+		return;
+	}
+	if(v->base_count<HRO_EQ_BASE_MAX) {
+		HroEqBaseInfo* d=&v->base[v->base_count++];
+		d->item=item;d->slots=slots;
+	}
+}
+static void hro_eq_instance_record(HroEqProtocol* state,const char* p) {
+	uint32_t row;
+	if(state->building||!hro_daily_number(&p,&row,'|')||!row||row>HRO_EQ_MAX_ROWS)return;
+	HroEqInstance* d=&state->work.instances[row-1];
+	if(d->received)goto invalid;
+	if(!hro_daily_number(&p,&d->item,'|')||!d->item||
+		!hro_daily_number(&p,&d->slots,'|')||d->slots>HRO_EQ_CARD_SLOTS||
+		!hro_daily_number(&p,&d->refine,'|')||d->refine>255||
+		!hro_daily_number(&p,&d->grade,'|')||d->grade>4||
+		!hro_daily_number(&p,&d->special,'|')||d->special>1)goto invalid;
+	for(uint32_t i=0;i<HRO_EQ_CARD_SLOTS;++i)
+		if(!hro_daily_number(&p,&d->cards[i],'|')||(d->special&&d->cards[i]))goto invalid;
+	if(!hro_daily_number(&p,&d->mask,0)||d->mask>=(1u<<HRO_EQ_OPTION_SLOTS))goto invalid;
+	d->received=1;return;
+invalid:
+	d->received=-1;
+}
+static void hro_eq_option_record(HroEqProtocol* state,const char* p) {
+	uint32_t row,slot;
+	if(state->building||!hro_daily_number(&p,&row,'|')||!row||row>HRO_EQ_MAX_ROWS)return;
+	HroEqInstance* d=&state->work.instances[row-1];
+	if(d->received!=1||!hro_daily_number(&p,&slot,'|')||slot>=HRO_EQ_OPTION_SLOTS||
+		!(d->mask&(1u<<slot))||(d->seen&(1u<<slot))||
+		!hro_eq_decode(p,d->options[slot],sizeof(d->options[slot]))||!d->options[slot][0]) {
+		d->received=-1;return;
+	}
+	d->seen|=1u<<slot;
+}
 /* Returns 1 for a complete new action, 2 for a new session/explicit close,
  * 0 for staging. Malformed records invalidate an incomplete action, never
  * publish a partly decoded menu. */
@@ -191,10 +261,14 @@ static int hro_eq_record(HroEqProtocol* state,const char* record) {
 	if(record[0]=='X'||record[0]=='K') {
 		if(!hro_daily_number(&p,&serial,0)||serial!=v->serial) return 0;
 		if(record[0]=='X') {state->valid=0;state->published=0;return 2;}
-		v->line_count=0;v->inline_ready=0;state->preview_phase=0;hro_eq_clear_previews(state);return 0;
+		v->line_count=0;v->inline_ready=0;state->preview_phase=0;hro_eq_clear_previews(state);
+		memset(v->instances,0,sizeof(v->instances));return 0;
 	}
 	if(!hro_daily_number(&p,&serial,'|')||serial!=v->serial) return 0;
 	switch(record[0]) {
+	case 'S': hro_eq_base_record(state,p);return 0;
+	case 'V': hro_eq_instance_record(state,p);return 0;
+	case 'W': hro_eq_option_record(state,p);return 0;
 	case 'G': hro_eq_catalog_begin(state,p);return 0;
 	case 'C': hro_eq_catalog_record(state,p);return 0;
 	case 'L': case 'T': {
@@ -283,6 +357,7 @@ static void hro_eq_after_reply(HroEqProtocol* state) {
 	state->published=0;
 	if(state->work.type==HRO_EQ_MENU) {
 		memset(state->icons,0,sizeof(state->icons));
+		memset(state->work.instances,0,sizeof(state->work.instances));
 		state->work.line_count=0;
 		state->work.inline_ready=0;
 		state->preview_phase=0;

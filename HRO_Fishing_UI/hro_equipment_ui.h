@@ -30,7 +30,7 @@ static int equip_catalog_open_,equip_catalog_scroll_;
 #define EQ_HIT_MAX (HRO_EQ_MAX_ROWS+HRO_EQ_PREVIEW_ROWS+HRO_EQ_MAX_LINES)
 typedef struct EquipItemHit {
 	RECT icon,row;
-	uint32_t item;
+	uint32_t item,ordinal;
 	char label[HRO_EQ_TEXT];
 } EquipItemHit;
 static EquipItemHit equip_item_hits_[EQ_HIT_MAX];
@@ -93,11 +93,11 @@ static void equip_plain(const char* src,char* dst,size_t cap) {
 }
 /* Hit boxes are rebuilt from the actual painted and clipped rows/lines,
  * including the current scroll offsets. The ID is the same one drawn. */
-static void equip_add_item_hit(RECT icon,RECT row,RECT clip,uint32_t item,const char* label) {
+static void equip_add_item_hit(RECT icon,RECT row,RECT clip,uint32_t item,const char* label,uint32_t ordinal) {
 	if(!item||equip_item_hit_count_>=EQ_HIT_MAX)return;
 	EquipItemHit* h=&equip_item_hits_[equip_item_hit_count_];
 	if(!IntersectRect(&h->icon,&icon,&clip)||!IntersectRect(&h->row,&row,&clip))return;
-	h->item=item;
+	h->item=item;h->ordinal=ordinal;
 	equip_plain(label,h->label,sizeof(h->label));
 	++equip_item_hit_count_;
 }
@@ -109,7 +109,8 @@ static const EquipItemHit* equip_item_at(POINT point,int icon_only) {
 	return NULL;
 }
 static void equip_inspect(HWND window,const EquipItemHit* h) {
-	if(h)daily_info_select_equipment(window,h->item,h->label);
+	if(h)daily_info_select_equipment(window,h->item,h->label,equip_seen_generation_,h->ordinal,
+		hro_eq_base_slots(&equip_view_,h->item),hro_eq_instance(&equip_view_,h->ordinal,h->item));
 }
 static void equip_button(HDC dc,RECT r,const char* title,int enabled,int primary) {
 	equip_fill(dc,r,enabled?(primary?RGB(46,102,133):RGB(218,229,234)):RGB(222,226,228));
@@ -153,14 +154,14 @@ static uint32_t equip_ui_choice(void) {
 		hro_eq_group_choice(&equip_view_,&equip_layout_,equip_selected_,equip_result_selected_):
 		hro_eq_primary_choice(&equip_view_,&equip_layout_,equip_selected_);
 }
-static void equip_draw_row(HDC dc,RECT pane,int j,int selected,int scroll,uint32_t item,const char* name) {
+static void equip_draw_row(HDC dc,RECT pane,int j,int selected,int scroll,uint32_t item,const char* name,uint32_t ordinal) {
 	RECT cell={pane.left+2,pane.top+2+j*EQ_ROW,pane.right-(scroll?9:2),pane.top+2+(j+1)*EQ_ROW-2};
 	if(selected)equip_fill(dc,cell,RGB(195,222,235));
 	else if(j&1)equip_fill(dc,cell,RGB(239,246,248));
 	equip_border(dc,cell,RGB(224,233,237));
 	RECT icon={cell.left+5,cell.top+2,cell.left+31,cell.bottom-2};
 	equip_icon(dc,icon,item);
-	equip_add_item_hit(icon,cell,pane,item,name);
+	equip_add_item_hit(icon,cell,pane,item,name,ordinal);
 	RECT text={cell.left+(item?35:7),cell.top,cell.right-4,cell.bottom};
 	char plain[HRO_EQ_TEXT];equip_plain(name,plain,sizeof(plain));
 	equip_text(dc,text,plain,RGB(28,48,58),DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
@@ -198,7 +199,10 @@ static void equip_draw_catalog(HDC dc,RECT r,RECT footer) {
 	equip_text(dc,label,"COMPATIBLE EQUIPMENT",RGB(48,85,104),DT_LEFT|DT_SINGLELINE|DT_VCENTER);
 	if(auto_open) {
 		RECT hint={10,55,r.right-10,76};
-		equip_text(dc,hint,"No eligible equipment for this operation.",RGB(95,115,123),DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
+		char reason[HRO_EQ_TEXT]="No eligible equipment for this operation.";
+		if(equip_view_.line_count==1&&!equip_view_.lines[0].item)
+			equip_plain(equip_view_.lines[0].text,reason,sizeof(reason));
+		equip_text(dc,hint,reason,RGB(95,115,123),DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
 	}
 	RECT pane={10,auto_open?79:57,r.right-10,r.bottom-EQ_FOOTER-8};
 	equip_catalog_rect_=pane;
@@ -214,7 +218,7 @@ static void equip_draw_catalog(HDC dc,RECT r,RECT footer) {
 		equip_border(dc,cell,RGB(224,233,237));
 		RECT icon={cell.left+5,cell.top+5,cell.left+31,cell.bottom-5};
 		equip_icon(dc,icon,e->item);
-		equip_add_item_hit(icon,cell,pane,e->item,e->name);
+		equip_add_item_hit(icon,cell,pane,e->item,e->name,0);
 		RECT name={cell.left+38,cell.top+2,cell.right-5,cell.top+19};
 		RECT reason={cell.left+38,cell.top+19,cell.right-5,cell.bottom};
 		equip_text(dc,name,e->name,e->status==1?RGB(28,48,58):RGB(91,106,113),DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
@@ -270,7 +274,7 @@ static void equip_draw(HDC dc,RECT r) {
 			const HroEqRow* row=&equip_view_.rows[equip_layout_.ordinal[i]-1];
 			const HroEqLine* gear=hro_eq_group_equipment(&equip_view_,&equip_layout_,i);
 			equip_draw_row(dc,rows,j,i==equip_selected_,max,gear?gear->item:row->item,
-				gear?gear->text:hro_eq_visible_label(row,&equip_layout_));
+				gear?gear->text:hro_eq_visible_label(row,&equip_layout_),equip_layout_.ordinal[i]);
 		}
 		equip_scroll_thumb(dc,rows,equip_row_scroll_,(int)equip_layout_.count,page);
 		label.left=lines.left;label.right=lines.right;
@@ -290,7 +294,7 @@ static void equip_draw(HDC dc,RECT r) {
 		for(int j=0;j<page;++j) {
 			int i=equip_result_scroll_+j;if(i>=count)break;
 			const HroEqRow* row=&equip_view_.rows[choices[i]-1];
-			equip_draw_row(dc,results,j,i==equip_result_selected_,max,row->item,hro_eq_visible_label(row,&equip_layout_));
+			equip_draw_row(dc,results,j,i==equip_result_selected_,max,row->item,hro_eq_visible_label(row,&equip_layout_),0);
 		}
 		equip_scroll_thumb(dc,results,equip_result_scroll_,count,page);
 		if(!count){
@@ -334,7 +338,15 @@ static void equip_draw(HDC dc,RECT r) {
 				equip_icon(dc,icon,line->item);
 				RECT hitrow={lines.left+1,y,lines.right-8,y+h};
 				RECT clip={lines.left+1,lines.top+1,lines.right-8,lines.bottom-1};
-				equip_add_item_hit(icon,hitrow,clip,line->item,line->text);
+				uint32_t ordinal=0;
+				// Only the first equipment line of the exact selected
+				// preview can refer to an instance. Cost/result icons are base items.
+				if(equip_layout_.direct&&!equip_layout_.grouped&&i==0) {
+					uint32_t choice=equip_ui_choice();
+					const HroEqRowPreview* preview=hro_eq_find_preview(&equip_view_,choice);
+					if(preview&&line==preview->lines&&hro_eq_instance(&equip_view_,choice,line->item))ordinal=choice;
+				}
+				equip_add_item_hit(icon,hitrow,clip,line->item,line->text,ordinal);
 				RECT text={lines.left+(line->item?40:8),y+3,lines.right-12,y+h-2};
 				char plain[HRO_EQ_TEXT];equip_plain(line->text,plain,sizeof(plain));
 				equip_text(dc,text,plain,RGB(33,50,59),DT_WORDBREAK);

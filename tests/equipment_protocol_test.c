@@ -330,8 +330,48 @@ static void catalog_test(void) {
 	memset(&state,0,sizeof(state));published=new_sessions=0;
 	puts("Equipment catalogue: exact item IDs/status, local-only metadata, close-only list, persistence, invalid/incomplete/stale records passed.");
 }
+static void instance_snapshot_test(void) {
+	static HroEqProtocol p;
+	hro_eq_record(&p,"B|9|1234|1");
+	hro_eq_record(&p,"S|9|450172|1");
+	assert(hro_eq_base_slots(&p.work,450172)==1&&hro_eq_base_slots(&p.work,999)==-1);
+	/* Same item type, different actual rows and equipped state. */
+	hro_eq_record(&p,"V|9|2|450172|1|12|4|0|4140|0|312014|312021|5");
+	hro_eq_record(&p,"W|9|2|0|41544B3A20313031"); /* ATK: 101 */
+	hro_eq_record(&p,"W|9|2|2|435249543A202D35"); /* CRIT: -5 */
+	hro_eq_record(&p,"V|9|3|450172|1|8|2|0|4141|0|0|312015|0");
+	hro_eq_record(&p,"I|9|2|450172");hro_eq_record(&p,"I|9|3|450172");
+	hro_eq_record(&p,"A|9|1|1|3");
+	hro_eq_record(&p,"R|9|1|1|43616E63656C");
+	hro_eq_record(&p,"R|9|1|2|476561722031");
+	hro_eq_record(&p,"R|9|1|3|476561722032");
+	assert(hro_eq_record(&p,"E|9|1")==1);
+	const HroEqInstance* a=hro_eq_instance(&p.work,2,450172);
+	const HroEqInstance* b=hro_eq_instance(&p.work,3,450172);
+	assert(a&&b&&a->refine==12&&a->grade==4&&b->refine==8);
+	assert(a->cards[0]==4140&&b->cards[0]==4141&&a->cards[3]==312021);
+	assert(!strcmp(a->options[0],"ATK: 101")&&!strcmp(a->options[2],"CRIT: -5"));
+	assert(!hro_eq_instance(&p.work,2,450173));
+	unsigned char reply[7];assert(hro_eq_reply(&p.work,3,reply)==7&&reply[6]==3);
+	hro_eq_after_reply(&p);
+	assert(!hro_eq_instance(&p.work,2,450172)&&hro_eq_base_slots(&p.work,450172)==1);
+	/* Incomplete, stale, and duplicate option data never becomes a snapshot. */
+	hro_eq_record(&p,"V|9|2|450172|1|9|0|0|0|0|0|0|1");
+	hro_eq_record(&p,"W|8|2|0|41"); /* stale session */
+	hro_eq_record(&p,"V|9|3|450172|1|9|0|0|0|0|0|0|1");
+	hro_eq_record(&p,"W|9|3|0|41");hro_eq_record(&p,"W|9|3|0|42");
+	hro_eq_record(&p,"A|9|2|1|3");
+	hro_eq_record(&p,"R|9|2|1|43616E63656C");
+	hro_eq_record(&p,"R|9|2|2|41");hro_eq_record(&p,"R|9|2|3|42");
+	assert(hro_eq_record(&p,"E|9|2")==1);
+	assert(!hro_eq_instance(&p.work,2,450172)&&!hro_eq_instance(&p.work,3,450172));
+	assert(hro_eq_reply(&p.work,2,reply)==7&&reply[6]==2);
+	hro_eq_record(&p,"K|9");assert(!hro_eq_instance(&p.work,3,450172));
+	hro_eq_record(&p,"B|10|1234|2");assert(hro_eq_base_slots(&p.work,450172)==-1);
+}
+
 int main(void) {
-	filter_test();
+	filter_test();instance_snapshot_test();
 	presentation_test();inline_preview_test();row_preview_test();grouped_preview_test();catalog_test();
 	HroEqWire wire={0};unsigned char raw[96];
 	/* Old login probes and incomplete/malformed begin records must do nothing. */

@@ -174,3 +174,21 @@ manual dragging, minimize/restore and closing the source remain unchanged.
 The integration fixture checks actual z-order on overlapping catalogue
 windows, repeated/changed inspection, source raises and Attendance focus
 changes. This is a DLL-only correction with no server/protocol changes.
+
+## 27.3.11.0: item-instance inspection
+
+The existing item-information viewer now shows the authoritative card-slot
+count, socket contents, current refine/grade and random options for an exact
+equipment menu row. Card slots use blue borders and existing socket
+enchantments beyond the physical card slots use amber borders. The
+scrollable description starts with the actual instance data, followed by
+the installed itemInfo description. The catalogue and result/material
+icons show base item information only, so two copies of the same ID cannot
+be confused. Special metadata is not interpreted as card IDs.
+
+Optional S/V/W records provide read-only metadata; missing, malformed,
+mismatched and incomplete snapshots are ignored without changing menu
+ordinals. Snapshot names/options are rendered as literal text, never URL
+or navigation markup. The existing native NPC action packets are unchanged.
+The fixed Lapine selector also supports consultation of unowned devices:
+the server supplies their compatibility list but no Apply action.
