@@ -2,8 +2,6 @@
 #define HRO_DAILY_UI_H
 #include "hro_daily_visibility.h"
 
-static HroDailyVisibility daily_visibility_;
-
 #define DAILY_W 526
 #define DAILY_H 384
 static HBITMAP daily_icons_[HRO_DAILY_MAX], daily_slots_[2];
@@ -15,8 +13,78 @@ static unsigned long daily_painted_generation_;
 static uint32_t daily_painted_claimed_, daily_painted_can_claim_;
 static int daily_painted_pending_, daily_painted_result_;
 
-static HBITMAP daily_load_slot(const char* filename) {
-	return load_named_bitmap("data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\check_attendance\\", filename, "");
+#define HRO_DAILY_ASSETS_READY (WM_APP+73)
+typedef struct DailyAssetBatch {
+    HWND owner;
+    int count;
+    int slot[HRO_BITMAP_BATCH_MAX];
+    uint32_t ids[HRO_BITMAP_BATCH_MAX];
+    char resources[HRO_BITMAP_BATCH_MAX][64];
+    HroBitmapRequest requests[HRO_BITMAP_BATCH_MAX];
+} DailyAssetBatch;
+static int daily_assets_running_;
+static PVOID volatile daily_assets_ready_;
+static void daily_assets_free(DailyAssetBatch* batch) {
+    for(int k=0;k<batch->count;++k)
+        if(batch->requests[k].bitmap) DeleteObject(batch->requests[k].bitmap);
+    HeapFree(GetProcessHeap(),0,batch);
+}
+static DWORD WINAPI daily_load_assets_thread(LPVOID arg) {
+    DailyAssetBatch* batch=(DailyAssetBatch*)arg;
+    load_bitmap_batch(batch->requests,batch->count);
+    InterlockedExchangePointer(&daily_assets_ready_,batch);
+    PostMessageA(batch->owner,HRO_DAILY_ASSETS_READY,0,0);
+    return 0;
+}
+static void daily_assets_complete(DailyAssetBatch* batch) {
+    daily_assets_running_=0;
+    for(int k=0;k<batch->count;++k) {
+        int i=batch->slot[k];
+        if (i>=HRO_DAILY_MAX) {
+            daily_slots_[i-HRO_DAILY_MAX]=batch->requests[k].bitmap;
+            batch->requests[k].bitmap=NULL;
+        } else if (daily_icon_ids_[i]==batch->ids[k] &&
+            !strcmp(daily_icon_resources_[i],batch->resources[k])) {
+            daily_icon_attempted_[i]=1;
+            daily_icons_[i]=batch->requests[k].bitmap;
+            batch->requests[k].bitmap=NULL;
+        }
+    }
+    daily_assets_free(batch);
+    InvalidateRect(daily_window_,NULL,FALSE);
+}
+static void daily_prepare_assets(const HroDailyCatalog* view) {
+    if(daily_assets_running_) return;
+    int pending=!daily_slots_attempted_;
+    for(int i=0;i<(int)view->total && i<HRO_DAILY_MAX;++i)
+        if(!daily_icon_attempted_[i]) pending=1;
+    if(!pending) return;
+    DailyAssetBatch* batch=(DailyAssetBatch*)HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*batch));
+    if(!batch) return;
+    batch->owner=daily_window_;
+    if(!daily_slots_attempted_) {
+        daily_slots_attempted_=1;
+        for(int i=0;i<2;++i) {
+            int k=batch->count++;
+            batch->slot[k]=HRO_DAILY_MAX+i;
+            hro_join(batch->requests[k].path,sizeof(batch->requests[k].path),
+                "data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\check_attendance\\",i?"bt_slot_b.bmp":"bt_slot_a.bmp","");
+        }
+    }
+    for(int i=0;i<(int)view->total && i<HRO_DAILY_MAX;++i) {
+        if(daily_icon_attempted_[i]) continue;
+        int k=batch->count++;
+        batch->slot[k]=i;
+        batch->ids[k]=view->rewards[i].id;
+        lstrcpynA(batch->resources[k],view->rewards[i].resource,sizeof(batch->resources[k]));
+        if(view->rewards[i].id<=INT_MAX)
+            build_item_image_path((int)view->rewards[i].id,view->rewards[i].resource,
+                batch->requests[k].path,sizeof(batch->requests[k].path));
+    }
+    daily_assets_running_=1;
+    HANDLE worker=CreateThread(NULL,0,daily_load_assets_thread,batch,0,NULL);
+    if(worker) CloseHandle(worker);
+    else { load_bitmap_batch(batch->requests,batch->count); daily_assets_complete(batch); }
 }
 
 static void daily_bitmap(HDC dc, HBITMAP image, RECT bounds, int original_size) {
@@ -153,18 +221,6 @@ static void daily_constrain_position(DailyWindowPosition* position, POINT origin
 }
 
 /* Check actual Z-order rather than assuming ownership is sufficient. */
-static int daily_is_above_window(HWND above, HWND below) {
-	if (!above || !below || above == below) return 0;
-	HWND current = GetWindow(below,GW_HWNDPREV);
-	for (int i=0; current && i<512; ++i) {
-		if (current == above) return 1;
-		HWND next = GetWindow(current,GW_HWNDPREV);
-		if (next == current) break;
-		current = next;
-	}
-	return 0;
-}
-
 /* Item information is independent of the claim and uses the installed
  * itemInfo description. It never requests an item from the map-server. */
 #define DAILY_INFO_W 324
@@ -174,7 +230,9 @@ static int daily_is_above_window(HWND above, HWND below) {
 #define DAILY_INFO_TEXT_TOP 166
 #define DAILY_INFO_TEXT_BOTTOM 441
 #define DAILY_INFO_SCROLL_X (DAILY_INFO_W-27)
-static HWND daily_info_window_;
+static HWND daily_info_window_,daily_info_owner_;
+static int daily_info_equipment_;
+static char daily_info_context_[160];
 static int daily_info_open_, daily_info_index_, daily_info_scroll_, daily_info_max_scroll_;
 static unsigned long daily_info_generation_;
 static HroDailyReward daily_info_reward_;
@@ -210,38 +268,83 @@ static int daily_info_to_wide(const char* source, WCHAR* dest, int capacity) {
     return converted;
 }
 
-static void daily_info_select(int index) {
-    if (!daily_info_window_ || index < 0 || index >= HRO_DAILY_MAX) return;
-    AcquireSRWLockShared(&daily_lock_);
-    if (!daily_visible_ || index >= (int)daily_current_.total) {
-        ReleaseSRWLockShared(&daily_lock_);
-        return;
-    }
-    HroDailyReward reward = daily_current_.rewards[index];
-    unsigned long generation = daily_generation_;
-    ReleaseSRWLockShared(&daily_lock_);
-    if (daily_info_open_ && daily_info_generation_ == generation && daily_info_index_ == index)
-        return;
+/* Both custom systems use the same local item-information viewer. An
+ * equipment popup is owned by the equipment window (not the calendar),
+ * and never becomes a topmost desktop window. No packets are sent. */
+static void daily_info_open_item(HWND owner,int equipment,int index,const HroDailyReward* reward,
+    unsigned long generation,const char* context) {
+    if (!daily_info_window_ || !owner || !reward->id || reward->id>INT_MAX) return;
+    if (daily_info_open_ && daily_info_owner_==owner &&
+        daily_info_equipment_==equipment && daily_info_generation_==generation &&
+        daily_info_index_==index && daily_info_reward_.id==reward->id &&
+        !strcmp(daily_info_context_,context)) return;
     daily_info_close();
-    daily_info_generation_ = generation;
-    daily_info_index_ = index;
-    daily_info_reward_ = reward;
-    daily_info_scroll_ = daily_info_max_scroll_ = 0;
-    char description[HRO_PREVIEW_CAP] = {0}, resource[128] = {0};
+    if (daily_info_owner_!=owner) {
+        memset(&daily_info_position_,0,sizeof(daily_info_position_));
+        SetWindowLongPtrA(daily_info_window_,GWLP_HWNDPARENT,(LONG_PTR)owner);
+    }
+    daily_info_owner_=owner;
+    daily_info_equipment_=equipment;
+    daily_info_generation_=generation;
+    daily_info_index_=index;
+    daily_info_reward_=*reward;
+    SetWindowTextA(daily_info_window_,reward->name);
+    lstrcpynA(daily_info_context_,context,sizeof(daily_info_context_));
+    daily_info_scroll_=daily_info_max_scroll_=0;
+    char description[HRO_PREVIEW_CAP] = {0}, resource[128] = {0}, server[64]={0};
+    int custom=0;
     WCHAR wide[HRO_PREVIEW_CAP] = {0};
-    if (!find_daily_item_description(reward.id,description,sizeof(description)) ||
+    if (!find_daily_item_description(reward->id,description,sizeof(description),server,sizeof(server),&custom) ||
         !daily_info_to_wide(description,wide,ARRAYSIZE(wide)) || !wide[0])
         lstrcpynW(wide,L"No description available in the installed client.",ARRAYSIZE(wide));
     hro_preview_parse(wide,&daily_info_text_);
-    if (!find_item_resource((int)reward.id,resource,sizeof(resource)))
-        lstrcpynA(resource,reward.resource,sizeof(resource));
+    char db_label[128]={0}, db_prefix[HRO_PREVIEW_URL_CAP]={0};
+    WCHAR db_wlabel[128]={0}, db_wurl[HRO_PREVIEW_URL_CAP]={0};
+    if (hro_preview_database((const char*)preview_config_,preview_config_size_,server,custom,
+            db_label,sizeof(db_label),db_prefix,sizeof(db_prefix))) {
+        char id[16], url[HRO_PREVIEW_URL_CAP]; wsprintfA(id,"%u",reward->id);
+        if (hro_join(url,sizeof(url),db_prefix,id,"") &&
+            daily_info_to_wide(db_label,db_wlabel,ARRAYSIZE(db_wlabel)))
+            daily_info_to_wide(url,db_wurl,ARRAYSIZE(db_wurl));
+    }
+    hro_preview_footer(&daily_info_text_,reward->id,db_wlabel,db_wurl);
+    if (!find_item_resource((int)reward->id,resource,sizeof(resource)))
+        lstrcpynA(resource,reward->resource,sizeof(resource));
     daily_info_icon_=load_collection_image(resource);
-    if (!daily_info_icon_ && daily_icons_[index] && daily_icon_ids_[index] == reward.id &&
-        !strcmp(daily_icon_resources_[index], reward.resource))
-        daily_info_icon_ = (HBITMAP)CopyImage(daily_icons_[index], IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION);
-    if (!daily_info_icon_) daily_info_icon_ = load_item_image((int)reward.id, reward.resource);
-    daily_info_open_ = 1;
-    InvalidateRect(daily_info_window_, NULL, FALSE);
+    if (!daily_info_icon_ && !equipment && index>=0 && index<HRO_DAILY_MAX &&
+        daily_icons_[index] && daily_icon_ids_[index]==reward->id &&
+        !strcmp(daily_icon_resources_[index],reward->resource))
+        daily_info_icon_=(HBITMAP)CopyImage(daily_icons_[index],IMAGE_BITMAP,0,0,LR_CREATEDIBSECTION);
+    if (!daily_info_icon_) daily_info_icon_=load_item_image((int)reward->id,reward->resource);
+    daily_info_open_=1;
+    InvalidateRect(daily_info_window_,NULL,FALSE);
+}
+static void daily_info_select(int index) {
+    if (!daily_info_window_ || index<0 || index>=HRO_DAILY_MAX) return;
+    AcquireSRWLockShared(&daily_lock_);
+    if (!daily_visible_ || index>=(int)daily_current_.total) {
+        ReleaseSRWLockShared(&daily_lock_);
+        return;
+    }
+    HroDailyReward reward=daily_current_.rewards[index];
+    unsigned long generation=daily_generation_;
+    ReleaseSRWLockShared(&daily_lock_);
+    daily_info_open_item(daily_window_,0,index,&reward,generation,"");
+}
+static void daily_info_select_equipment(HWND owner,uint32_t item,const char* label) {
+    if (!item || item>INT_MAX) return;
+    HroDailyReward reward={0};reward.id=item;
+    if (!find_equipment_item_name(item,reward.name,sizeof(reward.name))) {
+        if (label && label[0]) lstrcpynA(reward.name,label,sizeof(reward.name));
+        else wsprintfA(reward.name,"Item %u",(unsigned)item);
+    }
+    daily_info_open_item(owner,1,-1,&reward,0,label?label:"");
+}
+static void daily_info_close_equipment(HWND owner) {
+    if (daily_info_open_ && daily_info_equipment_ && daily_info_owner_==owner) daily_info_close();
+}
+static void daily_info_close_calendar(void) {
+    if (daily_info_open_ && !daily_info_equipment_) daily_info_close();
 }
 
 static RECT daily_info_close_rect(void) { RECT r = {DAILY_INFO_W-26,5,DAILY_INFO_W-8,22}; return r; }
@@ -351,7 +454,20 @@ static int daily_info_link_at(int x,int y) {
 /* No verified entry point exists for Ragnarok's internal Navi UI.
  * Copy the validated local destination on an explicit click instead of
  * injecting keyboard events, sending packets or calling guessed addresses. */
-static void daily_info_copy_location(int link) {
+static void daily_info_activate_link(int link) {
+    if (link>=HRO_PREVIEW_URL_BASE) {
+        size_t index=(size_t)(link-HRO_PREVIEW_URL_BASE);
+        if (index>=daily_info_text_.url_count) return;
+        const WCHAR* url=daily_info_text_.urls[index];
+        WCHAR checked[HRO_PREVIEW_URL_CAP];
+        if (!hro_preview_url(url,url+wcslen(url),checked)) return;
+        INT_PTR result=(INT_PTR)ShellExecuteW(daily_info_window_,L"open",checked,NULL,NULL,SW_SHOWNORMAL);
+        if (result<=32) {
+            lstrcpynW(daily_info_status_,L"Could not open the website.",ARRAYSIZE(daily_info_status_));
+            InvalidateRect(daily_info_window_,NULL,FALSE);
+        }
+        return;
+    }
     if (link<1 || link>(int)daily_info_text_.nav_count) return;
     HroPreviewNav* nav=&daily_info_text_.nav[link-1];
     WCHAR location[96];
@@ -416,9 +532,16 @@ static void daily_info_paint(HDC dc) {
     SelectObject(dc,normal);
 
     RECT restrictions={109,78,DAILY_INFO_W-12,126};
-    daily_bevel(dc,restrictions,RGB(234,241,249),shadow,light);
+    if (!daily_info_equipment_) daily_bevel(dc,restrictions,RGB(234,241,249),shadow,light);
     RECT binding={114,81,DAILY_INFO_W-17,101}, duration={114,102,DAILY_INFO_W-17,123};
-    if (daily_info_reward_.metadata_known) {
+    if (daily_info_equipment_) {
+        if (daily_info_context_[0] && strcmp(daily_info_context_,daily_info_reward_.name)) {
+            WCHAR context[160];daily_info_to_wide(daily_info_context_,context,ARRAYSIZE(context));
+            RECT context_rect={114,78,DAILY_INFO_W-17,126};
+            SetTextColor(dc,ink);
+            DrawTextW(dc,context,-1,&context_rect,DT_WORDBREAK|DT_NOPREFIX|DT_END_ELLIPSIS);
+        }
+    } else if (daily_info_reward_.metadata_known) {
         char binding_text[64], duration_value[64], duration_text[80];
         wsprintfA(binding_text,"Binding: %s",hro_daily_bound_name(daily_info_reward_.bound));
         hro_daily_duration_text(daily_info_reward_.duration,duration_value,sizeof(duration_value));
@@ -434,7 +557,7 @@ static void daily_info_paint(HDC dc) {
     /* This is only the normal-player restriction known from the configured
      * account/character binding or rental, not a fabricated base-item list.
      * Administrative trade permissions may bypass these restrictions. */
-    if (daily_info_reward_.metadata_known &&
+    if (!daily_info_equipment_ && daily_info_reward_.metadata_known &&
         (daily_info_reward_.duration ||
          daily_info_reward_.bound==HRO_DAILY_BOUND_ACCOUNT ||
          daily_info_reward_.bound==HRO_DAILY_BOUND_CHAR)) {
@@ -484,7 +607,7 @@ static void daily_info_paint(HDC dc) {
     daily_bevel(dc,down,RGB(227,237,247),light,shadow);
     daily_text(dc,up,"^",daily_info_max_scroll_?blue:shadow,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
     daily_text(dc,down,"v",daily_info_max_scroll_?blue:shadow,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-    if (daily_info_text_.nav_count) {
+    if (daily_info_status_[0] || daily_info_text_.nav_count) {
         RECT status={13,448,DAILY_INFO_W-13,467};
         SetTextColor(dc,blue);
         DrawTextW(dc,daily_info_status_[0]?daily_info_status_:L"Click an NPC link to copy its location.",-1,
@@ -533,7 +656,7 @@ static LRESULT CALLBACK daily_info_window_proc(HWND window, UINT message, WPARAM
 			daily_info_scroll(target-daily_info_scroll_);
 		} else {
 			int link=daily_info_link_at(x,y);
-			if (link) daily_info_copy_location(link);
+			if (link) daily_info_activate_link(link);
 		}
 		return 0;
 	}
@@ -562,20 +685,23 @@ static LRESULT CALLBACK daily_info_window_proc(HWND window, UINT message, WPARAM
 
 static void daily_info_update_window(void) {
 	if (!daily_info_window_ || !daily_info_open_) return;
-	AcquireSRWLockShared(&daily_lock_);
-	int valid = daily_visible_ && daily_generation_ == daily_info_generation_;
-	ReleaseSRWLockShared(&daily_lock_);
-	if (!valid) { daily_info_close(); return; }
-	if (!IsWindowVisible(daily_window_)) {
+	if (!IsWindow(daily_info_owner_)) { daily_info_close(); return; }
+	if (!daily_info_equipment_) {
+		AcquireSRWLockShared(&daily_lock_);
+		int valid=daily_visible_ && daily_generation_==daily_info_generation_;
+		ReleaseSRWLockShared(&daily_lock_);
+		if (!valid) { daily_info_close(); return; }
+	}
+	if (!IsWindowVisible(daily_info_owner_) || !IsWindowVisible(game_) || IsIconic(game_)) {
 		daily_drag_end(daily_info_window_,&daily_info_position_);
 		if (IsWindowVisible(daily_info_window_)) ShowWindow(daily_info_window_,SW_HIDE);
 		return;
 	}
 	RECT calendar, client; POINT origin = {0,0};
-	GetWindowRect(daily_window_,&calendar);
+	GetWindowRect(daily_info_owner_,&calendar);
 	GetClientRect(game_,&client); ClientToScreen(game_,&origin);
-	int width = (calendar.right-calendar.left)*DAILY_INFO_W/DAILY_W;
-	int height = (calendar.right-calendar.left)*DAILY_INFO_H/DAILY_W;
+	int width = daily_info_equipment_?DAILY_INFO_W:(calendar.right-calendar.left)*DAILY_INFO_W/DAILY_W;
+	int height = daily_info_equipment_?DAILY_INFO_H:(calendar.right-calendar.left)*DAILY_INFO_H/DAILY_W;
 	if (height>client.bottom && client.bottom>0) {
 		height=client.bottom;
 		width=height*DAILY_INFO_W/DAILY_INFO_H;
@@ -595,23 +721,9 @@ static void daily_info_update_window(void) {
 	RECT current; GetWindowRect(daily_info_window_,&current);
 	if (!IsWindowVisible(daily_info_window_) || current.left != x || current.top != y ||
 		current.right-current.left != width || current.bottom-current.top != height) {
-		SetWindowPos(daily_info_window_,HWND_TOPMOST,x,y,width,height,
-			SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_SHOWWINDOW);
+		SetWindowPos(daily_info_window_,NULL,x,y,width,height,
+			SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_SHOWWINDOW|SWP_NOZORDER);
 		InvalidateRect(daily_info_window_,NULL,FALSE);
-	} else {
-		/* The calendar can be re-raised over this popup even when both
-		 * rectangles and WS_VISIBLE have not changed. Restore the actual
-		 * stacking after the calendar update, only in the game foreground. */
-		HWND foreground = GetForegroundWindow();
-		DWORD pid = 0;
-		if (foreground) GetWindowThreadProcessId(foreground,&pid);
-		int topmost = (GetWindowLongPtrA(daily_info_window_,GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-		if (pid == GetCurrentProcessId() &&
-			(!topmost || !daily_is_above_window(daily_info_window_,daily_window_) ||
-			 !daily_is_above_window(daily_info_window_,game_))) {
-			SetWindowPos(daily_info_window_,HWND_TOPMOST,0,0,0,0,
-				SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_NOSENDCHANGING);
-		}
 	}
 }
 
@@ -639,22 +751,8 @@ static void daily_paint(HDC dc) {
 			}
 		}
 	}
-	/* Reuse the official slot art from existing data/GRFs, not the native
-	 * fixed calendar background. The independent 8-column layout supports 31. */
-	if (!daily_slots_attempted_) {
-		daily_slots_attempted_ = 1;
-		daily_slots_[0] = daily_load_slot("bt_slot_a.bmp");
-		daily_slots_[1] = daily_load_slot("bt_slot_b.bmp");
-	}
-	/* Limit GRF lookups per paint to avoid a 31-icon synchronous stall. */
-	int budget = 1;
-	for (int i = 0; i < (int)view.total && budget; ++i) {
-		if (!daily_icon_attempted_[i]) {
-			daily_icon_attempted_[i] = 1;
-			daily_icons_[i] = load_item_image((int)view.rewards[i].id, view.rewards[i].resource);
-			--budget;
-		}
-	}
+	/* Publish the new catalogue's assets together, after background I/O. */
+	daily_prepare_assets(&view);
 
 	const COLORREF ink = RGB(36, 45, 59), muted = RGB(102, 111, 125);
 	const COLORREF light = RGB(255,255,255), shadow = RGB(125,144,167);
@@ -806,7 +904,9 @@ static int daily_needs_repaint(void) {
 		daily_painted_pending_ != daily_pending_ ||
 		daily_painted_result_ != daily_result_;
 	ReleaseSRWLockShared(&daily_lock_);
-	if (changed || !daily_slots_attempted_) return 1;
+	if (changed) return 1;
+	if (daily_assets_running_) return 0;
+	if (!daily_slots_attempted_) return 1;
 	for (int i=0; i<total && i<HRO_DAILY_MAX; ++i)
 		if (!daily_icon_attempted_[i]) return 1;
 	return 0;
@@ -816,13 +916,16 @@ static LRESULT CALLBACK daily_window_proc(HWND window, UINT message, WPARAM w, L
 	/* Deliver mouse clicks without activating this popup or taking focus
 	 * away from the DirectDraw game. */
 	if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-	if (message == WM_TIMER) {
+    if (message == HRO_DAILY_ASSETS_READY || message == WM_TIMER) {
+        DailyAssetBatch* ready=(DailyAssetBatch*)InterlockedExchangePointer(&daily_assets_ready_,NULL);
+        if (ready) daily_assets_complete(ready);
+        if (message == HRO_DAILY_ASSETS_READY) return 0;
 		if (IsWindowVisible(window) && daily_needs_repaint()) InvalidateRect(window, NULL, FALSE);
 		return 0;
 	}
 	if (message == WM_CLOSE || (message == WM_KEYDOWN && w == VK_ESCAPE)) {
 		daily_drag_end(window,&daily_position_);
-		daily_info_close(); daily_hide(); ShowWindow(window, SW_HIDE); return 0;
+		daily_info_close_calendar(); daily_hide(); ShowWindow(window, SW_HIDE); return 0;
 	}
 	if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_RBUTTONUP) {
 		RECT area; GetClientRect(window, &area);
@@ -840,7 +943,7 @@ static LRESULT CALLBACK daily_window_proc(HWND window, UINT message, WPARAM w, L
 			return 0;
 		}
 		if (message == WM_LBUTTONUP && daily_hit(daily_close_rect(),x,y)) {
-			daily_info_close(); daily_hide(); ShowWindow(window, SW_HIDE); return 0;
+			daily_info_close_calendar(); daily_hide(); ShowWindow(window, SW_HIDE); return 0;
 		}
 		if (message == WM_LBUTTONUP && daily_hit(daily_claim_rect(),x,y)) {
 			daily_claim(); InvalidateRect(window,NULL,FALSE); return 0;
@@ -881,27 +984,12 @@ static LRESULT CALLBACK daily_window_proc(HWND window, UINT message, WPARAM w, L
 	return DefWindowProcA(window,message,w,l);
 }
 
-/* Win32 visibility is not the same thing as being in front. The game may
- * raise its DirectDraw window without changing the popup's rectangle or
- * WS_VISIBLE flag. Walk upward from the owner to check actual Z-order. */
-static int daily_is_above_game(void) {
-	return daily_is_above_window(daily_window_,game_);
-}
-
 static void daily_update_window(void) {
 	if (!daily_window_) return;
-	/* The requested/open state belongs exclusively to the server catalogue
-	 * and user close. Foreground transitions only affect presentation. */
-	HWND foreground = GetForegroundWindow();
-	DWORD pid = 0;
-	if (foreground) GetWindowThreadProcessId(foreground, &pid);
-	enum HroDailyFocus focus = !pid ? HRO_DAILY_FOCUS_UNKNOWN :
-		pid == GetCurrentProcessId() ? HRO_DAILY_FOCUS_GAME : HRO_DAILY_FOCUS_OTHER;
 	int requested = daily_is_open();
 	int owner_ready = IsWindow(game_) && IsWindowVisible(game_) && !IsIconic(game_);
 	int visible = IsWindowVisible(daily_window_);
-	if (!hro_daily_should_show(&daily_visibility_, requested, owner_ready, visible,
-		focus, (uint32_t)GetTickCount())) {
+	if (!hro_daily_should_show(requested,owner_ready)) {
 		daily_drag_end(daily_window_,&daily_position_);
 		if (visible) ShowWindow(daily_window_, SW_HIDE);
 		return;
@@ -922,30 +1010,10 @@ static void daily_update_window(void) {
 	RECT current; GetWindowRect(daily_window_, &current);
 	if (!visible || current.left != x || current.top != y ||
 		current.right-current.left != width || current.bottom-current.top != height) {
-		/* Match the proven layered Fishing/Album/Recipe Book presentation:
-		 * place above the game without activating/reordering the owner. */
-		SetWindowPos(daily_window_, HWND_TOPMOST, x, y, width, height,
-			SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+		/* Owned popup: stay visible with the game, never force global topmost. */
+		SetWindowPos(daily_window_, NULL, x, y, width, height,
+			SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_NOZORDER);
 		InvalidateRect(daily_window_, NULL, FALSE);
-	} else if (focus == HRO_DAILY_FOCUS_GAME) {
-		/* Match the fishing HUD's continuous TOPMOST placement while the
-		 * game itself has focus. No move, resize, activation or repaint:
-		 * only restore stacking. If another HRO popup has focus, raise only
-		 * when the daily overlay has fallen behind the game. */
-		int game_foreground = foreground == game_ ||
-			(foreground && GetAncestor(foreground, GA_ROOT) == game_);
-		int topmost = (GetWindowLongPtrA(daily_window_, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-		/* Do not continuously raise the calendar over a visible description.
-		 * Restore the calendar if it actually falls behind the game; the
-		 * item popup's subsequent tick restores the group's stacking. */
-		int detail_visible = daily_info_open_ && IsWindowVisible(daily_info_window_);
-		int continuous_raise = game_foreground && !detail_visible;
-		if (hro_daily_should_raise(requested, owner_ready, visible, focus,
-			continuous_raise, continuous_raise || daily_is_above_game(), topmost)) {
-			SetWindowPos(daily_window_, HWND_TOPMOST, 0, 0, 0, 0,
-				SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
-				SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
-		}
 	}
 }
 #endif

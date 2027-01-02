@@ -1,5 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
+#ifdef _MSC_VER
+#pragma comment(lib,"shell32.lib")
+#endif
 #include <winsock2.h>
 #include <tlhelp32.h>
 #include <stdint.h>
@@ -769,35 +773,44 @@ static int strip_card_chat_packets(char* data, int length) {
 }
 
 #include "hro_daily_network.h"
+#include "hro_equipment_network.h"
 
 static int WSAAPI hooked_closesocket(SOCKET socket) {
+	equip_disconnected(socket);
 	daily_disconnected(socket);
 	return real_closesocket(socket);
 }
 
 static int WSAAPI hooked_recv(SOCKET s, char* buffer, int length, int flags) {
 	InterlockedIncrement(&recv_calls_);
+	if(length<=0||(flags&(MSG_PEEK|MSG_OOB)))return real_recv(s,buffer,length,flags);
 	for (;;) {
-		int result = real_recv(s, buffer, length, flags);
-		if (result <= 0) {
-			int error = result == SOCKET_ERROR ? WSAGetLastError() : 0;
-			if (result == 0 || (error != WSAEWOULDBLOCK && error != WSAEINTR))
-				daily_disconnected(s);
-			if (result == SOCKET_ERROR) WSASetLastError(error);
-			return result;
+		int result=equip_drain(s,buffer,length,0);
+		if(!result) {
+			result=real_recv(s,buffer,length,flags);
+			if(result<=0) {
+				int error=result==SOCKET_ERROR?WSAGetLastError():0;
+				if(result==0||(error!=WSAEWOULDBLOCK&&error!=WSAEINTR)) {
+					int pending=equip_drain(s,buffer,length,1);
+					if(pending>0)return pending;
+					equip_disconnected(s);
+					daily_disconnected(s);
+				}
+				if(result==SOCKET_ERROR)WSASetLastError(error);
+				return result;
+			}
+			result=daily_receive(s,buffer,result);
+			if(result)result=equip_receive(s,buffer,result,length);
 		}
-		result = daily_receive(s, buffer, result);
-		if (!result) continue;
-		parse_marker(buffer, result);
-		result = strip_card_chat_packets(buffer, result);
-		if (result > 0) return result;
-		/* Returning zero means an orderly socket shutdown to the game client.
-		 * A fully consumed HROCARD packet is not a shutdown: keep receiving until
-		 * normal data or the real socket status can be returned. */
+		if(!result)continue;
+		parse_marker(buffer,result);
+		result=strip_card_chat_packets(buffer,result);
+		if(result>0)return result;
 	}
 }
 
 static int WSAAPI hooked_send(SOCKET socket, const char* buffer, int length, int flags) {
+	equip_observe_send(socket, buffer, length);
 	// Keep the exact client-generated packet for a successful Recipe Book
 	// command. Replaying this packet avoids reopening RO's chat for repeats.
 	static const char prefix[] = "@hrocook ";
@@ -861,51 +874,67 @@ static BOOL cooking_replay_command(const char* command) {
 	return FALSE;
 }
 
+static DWORD equip_scatter(LPWSABUF buffers,DWORD count,const char* data,DWORD length) {
+	DWORD copied=0;
+	for(DWORD i=0;i<count&&copied<length;++i) {
+		DWORD chunk=buffers[i].len<length-copied?buffers[i].len:length-copied;
+		if(chunk)CopyMemory(buffers[i].buf,data+copied,chunk);
+		copied+=chunk;
+	}
+	return copied;
+}
 static int WSAAPI hooked_wsarecv(SOCKET socket, LPWSABUF buffers, DWORD count,
 	LPDWORD received, LPDWORD flags, LPWSAOVERLAPPED overlapped,
 	LPWSAOVERLAPPED_COMPLETION_ROUTINE completion) {
 	InterlockedIncrement(&wsarecv_calls_);
+	if(overlapped||!received||!buffers||!flags||(*flags&(MSG_PEEK|MSG_OOB)))
+		return real_wsarecv(socket,buffers,count,received,flags,overlapped,completion);
+	size_t capacity=0;
+	for(DWORD i=0;i<count;++i) {
+		if(buffers[i].len>(size_t)INT_MAX-capacity){capacity=INT_MAX;break;}
+		capacity+=buffers[i].len;
+	}
+	if(!capacity)return real_wsarecv(socket,buffers,count,received,flags,overlapped,completion);
 	for (;;) {
-		int result = real_wsarecv(socket, buffers, count, received, flags, overlapped, completion);
-		if (result != 0 || !received || *received == 0 || overlapped) {
-			if (!overlapped && result == 0 && received && *received == 0)
-				daily_disconnected(socket);
-			else if (result == SOCKET_ERROR) {
-				int error = WSAGetLastError();
-				if (!overlapped && error != WSAEWOULDBLOCK && error != WSAEINTR)
-					daily_disconnected(socket);
-				WSASetLastError(error);
+		char pending[HRO_EQ_MAX_PACKET+1];
+		int pending_cap=(int)(capacity<sizeof(pending)?capacity:sizeof(pending));
+		int n=equip_drain(socket,pending,pending_cap,0);
+		if(n>0) {
+			parse_marker(pending,n);
+			n=strip_card_chat_packets(pending,n);
+			if(n>0){*received=equip_scatter(buffers,count,pending,(DWORD)n);return 0;}
+			continue;
+		}
+		int result=real_wsarecv(socket,buffers,count,received,flags,overlapped,completion);
+		if(result!=0||!*received) {
+			int error=result==SOCKET_ERROR?WSAGetLastError():0;
+			if(result==0||(error!=WSAEWOULDBLOCK&&error!=WSAEINTR)) {
+				n=equip_drain(socket,pending,pending_cap,1);
+				if(n>0){*received=equip_scatter(buffers,count,pending,(DWORD)n);return 0;}
+				equip_disconnected(socket);daily_disconnected(socket);
 			}
+			if(result==SOCKET_ERROR)WSASetLastError(error);
 			return result;
 		}
-
-		const DWORD original_length = *received;
-		char* contiguous = (char*)HeapAlloc(GetProcessHeap(), 0, original_length);
-		if (!contiguous)
-			return result; // Never alter normal network data when allocation fails.
-
-		DWORD copied = 0;
-		for (DWORD i = 0; i < count && copied < original_length; ++i) {
-			DWORD chunk = buffers[i].len < original_length - copied ? buffers[i].len : original_length - copied;
-			if (chunk > 0) CopyMemory(contiguous + copied, buffers[i].buf, chunk);
-			copied += chunk;
+		const DWORD original_length=*received;
+		if(original_length>(DWORD)INT_MAX)return result;
+		size_t cap=original_length;
+		if(capacity>cap)cap+=capacity-cap>HRO_EQ_MAX_PACKET?HRO_EQ_MAX_PACKET:capacity-cap;
+		char* contiguous=(char*)HeapAlloc(GetProcessHeap(),0,cap);
+		if(!contiguous)return result;
+		DWORD copied=0;
+		for(DWORD i=0;i<count&&copied<original_length;++i) {
+			DWORD chunk=buffers[i].len<original_length-copied?buffers[i].len:original_length-copied;
+			if(chunk)CopyMemory(contiguous+copied,buffers[i].buf,chunk);
+			copied+=chunk;
 		}
-		copied = (DWORD)daily_receive(socket, contiguous, (int)copied);
-		if (copied) parse_marker(contiguous, (int)copied);
-		DWORD kept = copied ? (DWORD)strip_card_chat_packets(contiguous, (int)copied) : 0;
-		DWORD source = 0;
-		for (DWORD i = 0; i < count && source < kept; ++i) {
-			DWORD chunk = buffers[i].len < kept - source ? buffers[i].len : kept - source;
-			if (chunk > 0) CopyMemory(buffers[i].buf, contiguous + source, chunk);
-			source += chunk;
-		}
-		*received = kept;
-		HeapFree(GetProcessHeap(), 0, contiguous);
-
-		if (kept > 0)
-			return result;
-		// A block containing only internal HRO markers is not a socket close.
-		// Keep receiving until normal game data is available, mirroring hooked_recv.
+		copied=(DWORD)daily_receive(socket,contiguous,(int)copied);
+		if(copied)copied=(DWORD)equip_receive(socket,contiguous,(int)copied,(int)cap);
+		if(copied)parse_marker(contiguous,(int)copied);
+		DWORD kept=copied?(DWORD)strip_card_chat_packets(contiguous,(int)copied):0;
+		*received=equip_scatter(buffers,count,contiguous,kept);
+		HeapFree(GetProcessHeap(),0,contiguous);
+		if(kept>0)return result;
 	}
 }
 
@@ -1410,8 +1439,20 @@ static BOOL same_grf_path(const BYTE* entry, int length, const char* wanted) {
 	return TRUE;
 }
 
-static BOOL load_file_from_grf(const char* grf_path, const char* wanted, BYTE** output, DWORD* output_size) {
-	*output = NULL; *output_size = 0;
+typedef struct HroGrfRequest {
+    const char* path;
+    BYTE* bytes;
+    DWORD size;
+    int seen, length;
+} HroGrfRequest;
+
+/* One table inflate and scan per archive, whether reading one resource or
+ * an entire Attendance catalogue. Each request owns its decoded bytes. */
+static BOOL load_files_from_grf(const char* grf_path, HroGrfRequest* requests, int request_count) {
+    for (int k=0;k<request_count;++k) {
+        requests[k].seen=0;
+        requests[k].length=requests[k].path?lstrlenA(requests[k].path):0;
+    }
 	HANDLE file = CreateFileA(grf_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
 		NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (file == INVALID_HANDLE_VALUE) return FALSE;
@@ -1437,8 +1478,11 @@ static BOOL load_file_from_grf(const char* grf_path, const char* wanted, BYTE** 
 	}
 	HeapFree(GetProcessHeap(), 0, packed);
 	BOOL result = FALSE;
+    int remaining=0;
+    for (int k=0;k<request_count;++k)
+        if (requests[k].length && !requests[k].bytes) ++remaining;
 	DWORD p = 0;
-	for (DWORD i = 0; i < file_count && p < table_size; ++i) {
+	for (DWORD i = 0; i < file_count && p < table_size && remaining; ++i) {
 		DWORD name_start = p;
 		while (p < table_size && table[p]) ++p;
 		if (p >= table_size || table_size - p - 1 < 17) break;
@@ -1448,22 +1492,33 @@ static BOOL load_file_from_grf(const char* grf_path, const char* wanted, BYTE** 
 		DWORD real_size = read_u32(table + p); p += 4;
 		BYTE type = table[p++];
 		uint64_t data_offset = (uint64_t)read_u32(table + p) + 46; p += 4;
-		if (!(type & 1) || !same_grf_path(table + name_start, name_length, wanted)) continue;
-		if (!hro_grf_entry_valid(file_size, data_offset, compressed, aligned, real_size, type)) break;
-		BYTE* source = (BYTE*)HeapAlloc(GetProcessHeap(), 0, aligned);
-		BYTE* decoded = (BYTE*)HeapAlloc(GetProcessHeap(), 0, real_size + 1);
-		if (source && decoded && read_at(file, data_offset, source, aligned)) {
-			BOOL ok = real_size == compressed ? (memcpy(decoded, source, real_size), TRUE) :
-				grf_uncompress(decoded, real_size, source, compressed);
-			if (ok) { decoded[real_size] = 0; *output = decoded; *output_size = real_size; decoded = NULL; result = TRUE; }
-		}
-		if (source) HeapFree(GetProcessHeap(), 0, source);
-		if (decoded) HeapFree(GetProcessHeap(), 0, decoded);
-		break;
-	}
+        if (!(type & 1)) continue;
+        for (int k=0;k<request_count;++k) {
+            HroGrfRequest* r=&requests[k];
+            if (r->seen || r->bytes || !r->length || r->length!=name_length ||
+                !same_grf_path(table+name_start,name_length,r->path)) continue;
+            r->seen=1; --remaining;
+            if (!hro_grf_entry_valid(file_size,data_offset,compressed,aligned,real_size,type)) continue;
+            BYTE* source=(BYTE*)HeapAlloc(GetProcessHeap(),0,aligned);
+            BYTE* decoded=(BYTE*)HeapAlloc(GetProcessHeap(),0,real_size+1);
+            if (source && decoded && read_at(file,data_offset,source,aligned)) {
+                BOOL ok=real_size==compressed?(memcpy(decoded,source,real_size),TRUE):
+                    grf_uncompress(decoded,real_size,source,compressed);
+                if (ok) { decoded[real_size]=0; r->bytes=decoded; r->size=real_size; decoded=NULL; result=TRUE; }
+            }
+            if (source) HeapFree(GetProcessHeap(),0,source);
+            if (decoded) HeapFree(GetProcessHeap(),0,decoded);
+        }
+    }
 	HeapFree(GetProcessHeap(), 0, table);
 	CloseHandle(file);
 	return result;
+}
+
+static BOOL load_file_from_grf(const char* grf_path,const char* wanted,BYTE** output,DWORD* output_size) {
+    HroGrfRequest request={0}; request.path=wanted;
+    BOOL ok=load_files_from_grf(grf_path,&request,1);
+    *output=request.bytes; *output_size=request.size; return ok;
 }
 
 static BOOL client_root(char* root) {
@@ -1518,6 +1573,49 @@ static HBITMAP load_client_bitmap(const char* wanted) {
 	HBITMAP result = bitmap_from_memory(bytes, size);
 	HeapFree(GetProcessHeap(), 0, bytes);
 	return result;
+}
+
+/* Attendance-only batched bitmap lookup. Same loose-file and DATA.ini
+ * precedence, same bounds/bitmap checks; no shared mutable archive state. */
+#define HRO_BITMAP_BATCH_MAX 33
+typedef struct HroBitmapRequest { char path[320]; HBITMAP bitmap; } HroBitmapRequest;
+static void load_bitmap_batch(HroBitmapRequest* wanted,int count) {
+    if (count<1 || count>HRO_BITMAP_BATCH_MAX) return;
+    char root[MAX_PATH],path[MAX_PATH],grf_name[MAX_PATH];
+    if (!client_root(root)) return;
+    HroGrfRequest requests[HRO_BITMAP_BATCH_MAX]={0};
+    for (int k=0;k<count;++k) {
+        if (!wanted[k].path[0] || !hro_relative_path(wanted[k].path,1)) continue;
+        requests[k].path=wanted[k].path;
+        if (!hro_join(path,sizeof(path),root,wanted[k].path,"")) continue;
+        HANDLE loose=CreateFileA(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+            NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+        if (loose==INVALID_HANDLE_VALUE) continue;
+        uint64_t size=0;
+        BYTE* data=file_length(loose,&size)&&size&&size<=64u*1024u*1024u?
+            (BYTE*)HeapAlloc(GetProcessHeap(),0,(SIZE_T)size):NULL;
+        if (data && read_at(loose,0,data,(DWORD)size)) wanted[k].bitmap=bitmap_from_memory(data,(DWORD)size);
+        if (data) HeapFree(GetProcessHeap(),0,data);
+        CloseHandle(loose);
+        if (wanted[k].bitmap) requests[k].path=NULL;
+    }
+    if (!hro_join(path,sizeof(path),root,"DATA.ini","")) return;
+    for (int index=0;index<32;++index) {
+        int pending=0; for(int k=0;k<count;++k) if(requests[k].path) ++pending;
+        if (!pending) break;
+        char key[16],archive[MAX_PATH]; wsprintfA(key,"%d",index);
+        DWORD length=GetPrivateProfileStringA("Data",key,"",grf_name,sizeof(grf_name),path);
+        if (!length) break;
+        if (length>=sizeof(grf_name)-1 || !hro_relative_path(grf_name,1) ||
+            !hro_join(archive,sizeof(archive),root,grf_name,"")) continue;
+        load_files_from_grf(archive,requests,count);
+        for (int k=0;k<count;++k) {
+            if (!requests[k].bytes) continue;
+            wanted[k].bitmap=bitmap_from_memory(requests[k].bytes,requests[k].size);
+            HeapFree(GetProcessHeap(),0,requests[k].bytes); requests[k].bytes=NULL;
+            if (wanted[k].bitmap) requests[k].path=NULL;
+        }
+    }
 }
 
 static HBITMAP load_named_bitmap(const char* prefix, const char* name, const char* suffix) {
@@ -1849,28 +1947,88 @@ static BOOL find_item_description(int id, char* output, int output_length) {
 
 /* Attendance uses the installed English description with its formatting intact.
  * The recipe book retains its existing plain-text behavior. */
-static BOOL find_daily_item_description(uint32_t id, char* output, int output_length) {
+static BOOL find_equipment_item_name(uint32_t id,char* output,int output_length) {
 	load_english_item_info();
-	if (hro_preview_lua_description((const char*)english_item_info_table_,
-		english_item_info_table_size_, id, output, (size_t)output_length)) return TRUE;
-	/* Retain the previous local-text lookup for formats the richer
-	 * non-executing reader does not support. */
-	if (find_item_description_lua((int)id, output, output_length)) return TRUE;
-	return find_legacy_item_description((int)id, output, output_length, TRUE);
+	return hro_preview_lua_name((const char*)english_item_info_table_,
+		english_item_info_table_size_,id,output,(size_t)output_length);
 }
 
-static HBITMAP load_item_image(int item_id, const char* fallback_resource) {
+static BYTE* preview_config_;
+static DWORD preview_config_size_;
+static BYTE* preview_custom_;
+static DWORD preview_custom_size_;
+static int preview_config_attempted_;
+static void load_preview_config(void) {
+    if (preview_config_attempted_) return;
+    preview_config_attempted_=1;
+    load_client_file("SystemEN\\itemInfo.lua",&preview_config_,&preview_config_size_);
+    load_client_file("SystemEN\\itemInfo_C.lua",&preview_custom_,&preview_custom_size_);
+}
+static int preview_custom_table(const char* key,const char** data,size_t* size) {
+    if (!preview_custom_) return 0;
+    const char* p=(const char*)preview_custom_, *end=p+preview_custom_size_;
+    const char* table=hro_preview_assignment(p,end,key);
+    const char* stop=hro_preview_table_end(table,end);
+    if (!stop) return 0;
+    *data=table; *size=(size_t)(stop-table+1); return 1;
+}
+static BOOL find_daily_item_description(uint32_t id,char* output,int output_length,char* server,size_t server_cap,int* custom) {
+    load_english_item_info(); load_preview_config();
+    const char* source=NULL; size_t size=0;
+    const char* imported=NULL; size_t imported_size=0;
+    *custom=0; server[0]=0;
+    /* Match the known client's merge order: overrides always replace,
+     * base/guarded official additions precede new custom entries. */
+    if (preview_custom_table("tbl_override",&imported,&imported_size) &&
+        hro_preview_lua_description(imported,imported_size,id,output,(size_t)output_length)) {
+        source=imported; size=imported_size; *custom=1;
+    } else if (hro_preview_lua_description((const char*)english_item_info_table_,
+        english_item_info_table_size_,id,output,(size_t)output_length)) {
+        source=(const char*)english_item_info_table_; size=english_item_info_table_size_;
+    } else if (hro_preview_lua_description((const char*)preview_config_,preview_config_size_,
+        id,output,(size_t)output_length)) {
+        source=(const char*)preview_config_; size=preview_config_size_;
+    } else if (preview_custom_table("tbl_custom",&imported,&imported_size) &&
+        hro_preview_lua_description(imported,imported_size,id,output,(size_t)output_length)) {
+        source=imported; size=imported_size; *custom=1;
+    }
+    if (source) {
+        char flag[8];
+        hro_preview_lua_field(source,size,id,"Server",0,server,server_cap);
+        if (hro_preview_lua_field(source,size,id,"Custom",2,flag,sizeof(flag))) *custom=1;
+        if (!*custom && preview_custom_table("tbl_custom",&imported,&imported_size) &&
+            hro_preview_lua_name(imported,imported_size,id,flag,sizeof(flag))) *custom=1;
+        return TRUE;
+    }
+    /* Legacy description fallback; no invented database if metadata is absent. */
+    if (find_item_description_lua((int)id,output,output_length)) {
+        hro_preview_lua_field((const char*)english_item_info_table_,english_item_info_table_size_,
+            id,"Server",0,server,server_cap);
+        char flag[8];
+        *custom=hro_preview_lua_field((const char*)english_item_info_table_,english_item_info_table_size_,
+            id,"Custom",2,flag,sizeof(flag));
+        return TRUE;
+    }
+    return find_legacy_item_description((int)id,output,output_length,TRUE);
+}
+
+static BOOL build_item_image_path(int item_id,const char* fallback_resource,char* path,size_t cap) {
 	char resource_utf8[128] = {0}, resource[256] = {0};
 	if (!find_item_resource(item_id, resource_utf8, sizeof(resource_utf8)) &&
-		!hro_join(resource_utf8, sizeof(resource_utf8), "", fallback_resource ? fallback_resource : "", "")) return NULL;
-	if (!hro_relative_path(resource_utf8, 0)) return NULL;
+		!hro_join(resource_utf8, sizeof(resource_utf8), "", fallback_resource ? fallback_resource : "", "")) return FALSE;
+	if (!hro_relative_path(resource_utf8, 0)) return FALSE;
 	WCHAR wide_resource[128];
 	BOOL substituted = FALSE;
 	if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, resource_utf8, -1, wide_resource, 128) ||
 		!WideCharToMultiByte(949, WC_NO_BEST_FIT_CHARS, wide_resource, -1, resource, sizeof(resource), NULL, &substituted) || substituted) {
-		if (!hro_join(resource, sizeof(resource), "", resource_utf8, "")) return NULL;
+		if (!hro_join(resource, sizeof(resource), "", resource_utf8, "")) return FALSE;
 	}
-	return load_named_bitmap("data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\item\\", resource, ".bmp");
+	return hro_relative_path(resource,0) && hro_join(path,cap,"data\\texture\\\xC0\xAF\xC0\xFA\xC0\xCE\xC5\xCD\xC6\xE4\xC0\xCC\xBD\xBA\\item\\",resource,".bmp");
+}
+
+static HBITMAP load_item_image(int item_id,const char* fallback_resource) {
+    char path[320];
+    return build_item_image_path(item_id,fallback_resource,path,sizeof(path))?load_client_bitmap(path):NULL;
 }
 
 static void draw_item_image(HDC dc, RECT area, HBITMAP* image, int* attempted, int item_id, const char* resource_name) {
@@ -3142,6 +3300,7 @@ static LRESULT CALLBACK cooking_book_proc(HWND window, UINT message, WPARAM w, L
 }
 
 #include "hro_daily_ui.h"
+#include "hro_equipment_ui.h"
 
 static DWORD WINAPI hud_thread(void* unused) {
 	(void)unused;
@@ -3212,7 +3371,7 @@ static DWORD WINAPI hud_thread(void* unused) {
 	daily_class.hCursor = LoadCursor(NULL, IDC_ARROW);
 	daily_class.lpszClassName = "HRODailyAttendance";
 	RegisterClassA(&daily_class);
-	daily_window_ = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOPMOST,
+	daily_window_ = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
 		daily_class.lpszClassName, "Daily Attendance", WS_POPUP, 0, 0, DAILY_W, DAILY_H,
 		game_, NULL, daily_class.hInstance, NULL);
 	if (daily_window_) {
@@ -3226,11 +3385,12 @@ static DWORD WINAPI hud_thread(void* unused) {
 	info_class.lpszClassName = "HRODailyItemInformation";
 	RegisterClassA(&info_class);
 	if (daily_window_) {
-		daily_info_window_ = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOPMOST,
+		daily_info_window_ = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
 			info_class.lpszClassName, "Item Information", WS_POPUP, 0, 0, DAILY_INFO_W, DAILY_INFO_H,
 			daily_window_, NULL, info_class.hInstance, NULL);
 		if (daily_info_window_) SetLayeredWindowAttributes(daily_info_window_, 0, 255, LWA_ALPHA);
 	}
+	equip_create_window(wc.hInstance);
 	MSG message;
 	for (;;) {
 		while (PeekMessageA(&message, NULL, 0, 0, PM_REMOVE)) {
@@ -3248,6 +3408,7 @@ static DWORD WINAPI hud_thread(void* unused) {
 				SetWindowLongPtrA(card_album_, GWLP_HWNDPARENT, (LONG_PTR)game_);
 				SetWindowLongPtrA(cooking_book_, GWLP_HWNDPARENT, (LONG_PTR)game_);
 				if (daily_window_) SetWindowLongPtrA(daily_window_, GWLP_HWNDPARENT, (LONG_PTR)game_);
+				if (equip_window_) SetWindowLongPtrA(equip_window_, GWLP_HWNDPARENT, (LONG_PTR)game_);
 				daily_hide();
 				log_line("HikariRO game window updated.");
 			}
@@ -3314,6 +3475,7 @@ static DWORD WINAPI hud_thread(void* unused) {
 			}
 		} else ShowWindow(cooking_book_, SW_HIDE);
 		daily_update_window();
+		equip_update_window();
 		daily_info_update_window();
 		Sleep(33);
 	}
