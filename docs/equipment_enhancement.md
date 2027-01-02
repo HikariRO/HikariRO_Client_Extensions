@@ -192,3 +192,20 @@ ordinals. Snapshot names/options are rendered as literal text, never URL
 or navigation markup. The existing native NPC action packets are unchanged.
 The fixed Lapine selector also supports consultation of unowned devices:
 the server supplies their compatibility list but no Apply action.
+
+## 27.3.12.0: all socket positions and nested item information
+
+The equipment item's information always draws all four stored socket
+positions. Physical card slots have blue borders, existing non-card socket
+enhancements have amber borders, and unused non-card positions have a grey
+placeholder; this does not assert that a particular empty field is
+enchantable. Empty slots cannot be selected. The actual slot data and
+card-slot count come from the already published instance snapshot.
+
+Left- or right-clicking an occupied socket icon (or its description line)
+opens that item's local itemInfo description. Back restores the exact
+parent equipment snapshot, including its scroll position, in the same
+owned window. Closing the window or switching the source equipment
+discards the parent. There are no new packets or map-server changes.
+The Windows integration regression exercises empty slots, card and
+enchantment inspection, description links, Back, and zero outgoing traffic.

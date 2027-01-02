@@ -70,6 +70,17 @@ static int wait_equipment_info(const char* item_name) {
     fprintf(stderr,"Item popup expected %s, got %s\n",item_name,name);
     return 0;
 }
+/* Item viewer input is expressed in its logical 324 x 475 coordinates,
+ * even when a small game window scales it down. */
+static void click_item_info(int x,int y,int right) {
+    RECT area;GetClientRect(info_,&area);UpdateWindow(info_);
+    LPARAM pos=MAKELPARAM(x*area.right/324,y*area.bottom/475);
+    if(right)SendMessageA(info_,WM_RBUTTONUP,0,pos);
+    else {
+        SendMessageA(info_,WM_LBUTTONDOWN,MK_LBUTTON,pos);
+        SendMessageA(info_,WM_LBUTTONUP,0,pos);
+    }
+}
 static int frame(char* out, const char* marker) {
     int length=4+(int)strlen(marker)+1;
     out[0]=(char)0x8e; out[1]=0;
@@ -442,6 +453,8 @@ int main(void) {
             "HROEQUIP|L|4|0|436F73743A2031207820467261676D656E74;",
             "HROEQUIP|L|4|0|4048524F4551343A454E44524F57;",
             "HROEQUIP|I|4|2|310001;",
+            "HROEQUIP|S|4|450172|2;",
+            "HROEQUIP|V|4|2|450172|2|15|0|0|42424241|0|0|42424244|0;",
             "HROEQUIP|L|4|0|4048524F4551343A524F573A333A3238;",
             "HROEQUIP|L|4|450172|506F776572205369676E6574206F662053746172;",
             "HROEQUIP|L|4|0|436F73743A2032207820467261676D656E74;",
@@ -472,6 +485,25 @@ int main(void) {
         SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-60,client.bottom-22));
         SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(30,75));
         if(!wait_equipment_info("Power Signet of Star"))return fail("equipment item information");
+        /* Two physical card slots, empty third field and occupied fourth
+           field. Inspect either occupied socket without sending a menu reply.
+           Back restores the exact original row, not another same-ID copy. */
+        click_item_info(185,143,0);
+        if(!wait_equipment_info("Power Signet of Star"))return fail("empty third socket changed selection");
+        click_item_info(123,143,1);
+        if(!wait_equipment_info("Item 42424241"))return fail("card socket right-click inspection");
+        click_item_info(267,13,0);
+        if(!wait_equipment_info("Power Signet of Star"))return fail("back from card socket");
+        click_item_info(216,143,0);
+        if(!wait_equipment_info("Item 42424244"))return fail("fourth enchant socket left-click inspection");
+        click_item_info(267,13,0);
+        if(!wait_equipment_info("Power Signet of Star"))return fail("back from enchant socket");
+        click_item_info(37,210,0);
+        if(!wait_equipment_info("Item 42424241"))return fail("card socket description link");
+        click_item_info(267,13,0);
+        if(!wait_equipment_info("Power Signet of Star"))return fail("back from socket description");
+        queued=0;if(ioctlsocket(sender,FIONREAD,&queued)||queued)return fail("socket inspection sent traffic");
+        puts("PASS: empty slots are inert; card/enchant icon and text inspection with Back preserve the original item and emit no traffic.");
         SendMessageA(info_,WM_CLOSE,0,0);
         UpdateWindow(equipment_);
         SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-80,107));

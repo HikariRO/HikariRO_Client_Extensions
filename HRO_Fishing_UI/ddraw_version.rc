@@ -4,8 +4,8 @@
 #include <winver.h>
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 27,3,11,0
- PRODUCTVERSION 27,3,11,0
+ FILEVERSION 27,3,12,0
+ PRODUCTVERSION 27,3,12,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEFLAGS VS_FF_PRERELEASE
  FILEOS VOS_NT_WINDOWS32
@@ -18,11 +18,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "HikariRO\0"
             VALUE "FileDescription", "HikariRO Client Extensions - DirectDraw proxy (test)\0"
-            VALUE "FileVersion", "27.3.11.0\0"
+            VALUE "FileVersion", "27.3.12.0\0"
             VALUE "InternalName", "ddraw\0"
             VALUE "OriginalFilename", "ddraw.dll\0"
             VALUE "ProductName", "HikariRO Client Extensions\0"
-            VALUE "ProductVersion", "27.3.11.0\0"
+            VALUE "ProductVersion", "27.3.12.0\0"
             VALUE "Comments", "HikariRO client extension; not Microsoft's system DirectDraw library.\0"
         END
     END

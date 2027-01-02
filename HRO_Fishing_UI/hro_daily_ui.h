@@ -240,6 +240,18 @@ static HBITMAP daily_info_icon_;
 static HBITMAP daily_info_socket_icons_[HRO_EQ_CARD_SLOTS];
 static int daily_info_slots_=-1,daily_info_instance_known_;
 static HroEqInstance daily_info_instance_;
+/* A socket inspection reuses the same owned viewer. Preserve the exact
+ * original copy and scroll position instead of opening a competing window. */
+typedef struct DailyInfoParent {
+    int valid,index,slots,instance_known,scroll;
+    unsigned long generation;
+    HWND owner;
+    HroDailyReward reward;
+    HroEqInstance instance;
+    char context[160];
+} DailyInfoParent;
+static DailyInfoParent daily_info_parent_;
+#define DAILY_INFO_SOCKET_LINK_BASE 96
 static WCHAR daily_info_status_[128];
 
 typedef struct DailyInfoRun {
@@ -250,11 +262,11 @@ static DailyInfoRun daily_info_runs_[HRO_PREVIEW_CAP];
 static int daily_info_run_count_;
 static int daily_info_line_height_;
 
-static void daily_info_close(void) {
+static void daily_info_clear_contents(int hide) {
     daily_info_open_ = daily_info_raise_ = 0;
     if (daily_info_window_) {
         daily_drag_end(daily_info_window_,&daily_info_position_);
-        ShowWindow(daily_info_window_, SW_HIDE);
+        if(hide)ShowWindow(daily_info_window_, SW_HIDE);
     }
     if (daily_info_icon_) DeleteObject(daily_info_icon_);
     daily_info_icon_ = NULL;
@@ -266,6 +278,10 @@ static void daily_info_close(void) {
     memset(&daily_info_instance_,0,sizeof(daily_info_instance_));
     daily_info_run_count_ = 0;
     daily_info_status_[0] = 0;
+}
+static void daily_info_close(void) {
+    daily_info_clear_contents(1);
+    memset(&daily_info_parent_,0,sizeof(daily_info_parent_));
 }
 
 static int daily_info_to_wide(const char* source, WCHAR* dest, int capacity) {
@@ -279,67 +295,76 @@ static int daily_info_to_wide(const char* source, WCHAR* dest, int capacity) {
 /* Prepend literal, read-only snapshot text to the installed description.
  * Existing description colors and link IDs move with their characters;
  * server names/options cannot introduce navigation or URL markup. */
-static void daily_info_append(char* out,size_t cap,const char* line) {
-    size_t n=strlen(out),add=strlen(line);
-    if(n>=cap-1)return;
-    if(add>cap-n-1)add=cap-n-1;
-    memcpy(out+n,line,add);out[n+add]=0;
+static void daily_info_snapshot_add(WCHAR* out,unsigned char* links,size_t capacity,
+    const char* text,unsigned char link) {
+    WCHAR wide[512];
+    if(!daily_info_to_wide(text,wide,ARRAYSIZE(wide)))return;
+    size_t n=wcslen(out),add=wcslen(wide);
+    if(n>=capacity-1)return;
+    if(add>capacity-n-1)add=capacity-n-1;
+    memcpy(out+n,wide,add*sizeof(wide[0]));
+    for(size_t i=0;i<add;++i)links[n+i]=wide[i]==L'\n'?0:link;
+    out[n+add]=0;
+}
+static uint32_t daily_info_socket_item(int slot) {
+    if(slot<0||slot>=HRO_EQ_CARD_SLOTS||!daily_info_equipment_||
+        !daily_info_instance_known_||daily_info_instance_.special)return 0;
+    uint32_t item=daily_info_instance_.cards[slot];
+    return item<=INT_MAX?item:0;
 }
 static void daily_info_prepend_snapshot(void) {
     if(daily_info_slots_<0)return;
-    char details[2048]={0},line[256],name[128];
+    WCHAR details[2048]={0};
+    unsigned char links[ARRAYSIZE(details)]={0};
+    char line[256],name[128];
     if(!daily_info_instance_known_) {
-        snprintf(details,sizeof(details),"Card slots: %d\nBase equipment information (no specific copy).\n________\n",daily_info_slots_);
+        snprintf(line,sizeof(line),"Card slots: %d\nBase equipment information (no specific copy).\n________\n",daily_info_slots_);
+        daily_info_snapshot_add(details,links,ARRAYSIZE(details),line,0);
     }else {
         const HroEqInstance* d=&daily_info_instance_;
-        snprintf(details,sizeof(details),"Refine: +%u",d->refine);
+        snprintf(line,sizeof(line),"Refine: +%u",d->refine);
+        daily_info_snapshot_add(details,links,ARRAYSIZE(details),line,0);
         if(d->grade) {
             snprintf(line,sizeof(line),"   Grade: %c","DCBA"[d->grade-1]);
-            daily_info_append(details,sizeof(details),line);
+            daily_info_snapshot_add(details,links,ARRAYSIZE(details),line,0);
         }
         snprintf(line,sizeof(line),"\nCard slots: %d\n",daily_info_slots_);
-        daily_info_append(details,sizeof(details),line);
-        if(d->special) daily_info_append(details,sizeof(details),"Special equipment metadata; sockets unavailable.\n");
+        daily_info_snapshot_add(details,links,ARRAYSIZE(details),line,0);
+        if(d->special) daily_info_snapshot_add(details,links,ARRAYSIZE(details),"Special equipment metadata; sockets unavailable.\n",0);
         else {
-            for(int i=0;i<daily_info_slots_;++i) {
-                if(d->cards[i]) {
-                    if(!find_equipment_item_name(d->cards[i],name,sizeof(name)))
-                        snprintf(name,sizeof(name),"Item %u",d->cards[i]);
-                }else lstrcpynA(name,"Empty",sizeof(name));
-                snprintf(line,sizeof(line),"Card slot %d: %s\n",i+1,name);
-                daily_info_append(details,sizeof(details),line);
+            for(int i=0;i<HRO_EQ_CARD_SLOTS;++i) {
+                uint32_t item=daily_info_socket_item(i);
+                if(item) {
+                    if(!find_equipment_item_name(item,name,sizeof(name)))
+                        snprintf(name,sizeof(name),"Item %u",item);
+                }else if(d->cards[i])lstrcpynA(name,"Unknown item",sizeof(name));
+                else lstrcpynA(name,"Empty",sizeof(name));
+                if(i<daily_info_slots_)snprintf(line,sizeof(line),"Card slot %d: %s\n",i+1,name);
+                else if(d->cards[i])snprintf(line,sizeof(line),"Enchant (slot %d): %s\n",i+1,name);
+                else snprintf(line,sizeof(line),"Slot %d: Empty\n",i+1);
+                daily_info_snapshot_add(details,links,ARRAYSIZE(details),line,
+                    item?(unsigned char)(DAILY_INFO_SOCKET_LINK_BASE+i):0);
             }
-            int any=0;
-            for(int i=daily_info_slots_;i<HRO_EQ_CARD_SLOTS;++i) {
-                if(!d->cards[i])continue;
-                any=1;
-                if(!find_equipment_item_name(d->cards[i],name,sizeof(name)))
-                    snprintf(name,sizeof(name),"Item %u",d->cards[i]);
-                snprintf(line,sizeof(line),"Enchant (slot %d): %s\n",i+1,name);
-                daily_info_append(details,sizeof(details),line);
-            }
-            if(!any)daily_info_append(details,sizeof(details),"Enchantments: None\n");
         }
-        daily_info_append(details,sizeof(details),"Random options:\n");
-        if(!d->mask)daily_info_append(details,sizeof(details),"None\n");
+        daily_info_snapshot_add(details,links,ARRAYSIZE(details),"Random options:\n",0);
+        if(!d->mask)daily_info_snapshot_add(details,links,ARRAYSIZE(details),"None\n",0);
         else for(int i=0;i<HRO_EQ_OPTION_SLOTS;++i) {
             if(!(d->mask&(1u<<i)))continue;
             snprintf(line,sizeof(line),"%d. %s\n",i+1,d->options[i]);
-            daily_info_append(details,sizeof(details),line);
+            daily_info_snapshot_add(details,links,ARRAYSIZE(details),line,0);
         }
-        daily_info_append(details,sizeof(details),"________\n");
+        daily_info_snapshot_add(details,links,ARRAYSIZE(details),"________\n",0);
     }
-    WCHAR wide[2048];
-    if(!daily_info_to_wide(details,wide,ARRAYSIZE(wide)))return;
     HroPreviewText* t=&daily_info_text_;
-    size_t n=wcslen(wide),old=t->count;
+    size_t n=wcslen(details),old=t->count;
     if(n>=HRO_PREVIEW_CAP-1)return;
     if(old>HRO_PREVIEW_CAP-1-n)old=HRO_PREVIEW_CAP-1-n;
     memmove(t->text+n,t->text,old*sizeof(t->text[0]));
     memmove(t->color+n,t->color,old*sizeof(t->color[0]));
     memmove(t->link+n,t->link,old*sizeof(t->link[0]));
-    memcpy(t->text,wide,n*sizeof(wide[0]));
-    for(size_t i=0;i<n;++i){t->color[i]=HRO_PREVIEW_DEFAULT;t->link[i]=0;}
+    memcpy(t->text,details,n*sizeof(details[0]));
+    memcpy(t->link,links,n*sizeof(links[0]));
+    for(size_t i=0;i<n;++i)t->color[i]=HRO_PREVIEW_DEFAULT;
     t->count=old+n;t->text[t->count]=0;
 }
 /* Both custom systems use the same local item-information viewer. An
@@ -355,7 +380,7 @@ static void daily_info_open_item(HWND owner,int equipment,int index,const HroDai
         daily_info_raise_=1;
         return;
     }
-    daily_info_close();
+    daily_info_clear_contents(daily_info_owner_!=owner);
     if (daily_info_owner_!=owner)
         memset(&daily_info_position_,0,sizeof(daily_info_position_));
     if (GetWindow(daily_info_window_,GW_OWNER)!=owner)
@@ -416,6 +441,7 @@ static void daily_info_select(int index) {
     HroDailyReward reward=daily_current_.rewards[index];
     unsigned long generation=daily_generation_;
     ReleaseSRWLockShared(&daily_lock_);
+    daily_info_parent_.valid=0;
     daily_info_open_item(daily_window_,0,index,&reward,generation,"",-1,NULL);
 }
 static void daily_info_select_equipment(HWND owner,uint32_t item,const char* label,
@@ -426,7 +452,32 @@ static void daily_info_select_equipment(HWND owner,uint32_t item,const char* lab
         if (label && label[0]) lstrcpynA(reward.name,label,sizeof(reward.name));
         else wsprintfA(reward.name,"Item %u",(unsigned)item);
     }
+    daily_info_parent_.valid=0;
     daily_info_open_item(owner,1,ordinal?(int)ordinal:-1,&reward,generation,label?label:"",slots,instance);
+}
+static void daily_info_open_socket(int slot) {
+    uint32_t item=daily_info_socket_item(slot);
+    if(!item||daily_info_parent_.valid||!daily_info_open_)return;
+    DailyInfoParent* p=&daily_info_parent_;
+    p->valid=1;p->owner=daily_info_owner_;p->index=daily_info_index_;
+    p->generation=daily_info_generation_;p->reward=daily_info_reward_;
+    p->slots=daily_info_slots_;p->instance_known=daily_info_instance_known_;
+    p->instance=daily_info_instance_;p->scroll=daily_info_scroll_;
+    lstrcpynA(p->context,daily_info_context_,sizeof(p->context));
+    HroDailyReward reward={0};reward.id=item;
+    if(!find_equipment_item_name(item,reward.name,sizeof(reward.name)))
+        snprintf(reward.name,sizeof(reward.name),"Item %u",item);
+    char context[48];
+    snprintf(context,sizeof(context),slot<daily_info_slots_?"Card slot %d":"Enchant (slot %d)",slot+1);
+    daily_info_open_item(p->owner,1,-2-slot,&reward,p->generation,context,-1,NULL);
+}
+static void daily_info_return_parent(void) {
+    if(!daily_info_parent_.valid)return;
+    DailyInfoParent parent=daily_info_parent_;
+    daily_info_parent_.valid=0;
+    daily_info_open_item(parent.owner,1,parent.index,&parent.reward,parent.generation,
+        parent.context,parent.slots,parent.instance_known?&parent.instance:NULL);
+    daily_info_scroll_=parent.scroll;
 }
 static void daily_info_close_equipment(HWND owner) {
     if (daily_info_open_ && daily_info_equipment_ && daily_info_owner_==owner) daily_info_close();
@@ -436,6 +487,15 @@ static void daily_info_close_calendar(void) {
 }
 
 static RECT daily_info_close_rect(void) { RECT r = {DAILY_INFO_W-26,5,DAILY_INFO_W-8,22}; return r; }
+static RECT daily_info_back_rect(void) { RECT r = {DAILY_INFO_W-84,5,DAILY_INFO_W-31,22}; return r; }
+static RECT daily_info_socket_rect(int slot) {
+    RECT r={111+slot*31,132,135+slot*31,155};return r;
+}
+static int daily_info_socket_at(int x,int y) {
+    for(int i=0;i<HRO_EQ_CARD_SLOTS;++i)
+        if(daily_info_socket_item(i)&&daily_hit(daily_info_socket_rect(i),x,y))return i;
+    return -1;
+}
 static RECT daily_info_up_rect(void) { RECT r = {DAILY_INFO_SCROLL_X,DAILY_INFO_TRACK_TOP-18,DAILY_INFO_SCROLL_X+16,DAILY_INFO_TRACK_TOP}; return r; }
 static RECT daily_info_down_rect(void) { RECT r = {DAILY_INFO_SCROLL_X,DAILY_INFO_TRACK_BOTTOM,DAILY_INFO_SCROLL_X+16,DAILY_INFO_TRACK_BOTTOM+18}; return r; }
 
@@ -543,6 +603,10 @@ static int daily_info_link_at(int x,int y) {
  * Copy the validated local destination on an explicit click instead of
  * injecting keyboard events, sending packets or calling guessed addresses. */
 static void daily_info_activate_link(int link) {
+    if(link>=DAILY_INFO_SOCKET_LINK_BASE&&link<DAILY_INFO_SOCKET_LINK_BASE+HRO_EQ_CARD_SLOTS) {
+        daily_info_open_socket(link-DAILY_INFO_SOCKET_LINK_BASE);
+        return;
+    }
     if (link>=HRO_PREVIEW_URL_BASE) {
         size_t index=(size_t)(link-HRO_PREVIEW_URL_BASE);
         if (index>=daily_info_text_.url_count) return;
@@ -600,8 +664,14 @@ static void daily_info_paint(HDC dc) {
     HFONT normal=CreateFontA(-14,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
         DEFAULT_QUALITY,DEFAULT_PITCH,"Tahoma");
     HFONT previous=(HFONT)SelectObject(dc,heading);
-    RECT title={12,5,DAILY_INFO_W-32,24};
+    RECT title={12,5,daily_info_parent_.valid?DAILY_INFO_W-90:DAILY_INFO_W-32,24};
     daily_text(dc,title,"Item Information",blue,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+    if(daily_info_parent_.valid) {
+        RECT back=daily_info_back_rect();
+        daily_gradient(dc,back,light,RGB(191,213,233));
+        daily_edges(dc,back,light,RGB(91,115,146));
+        daily_text(dc,back,"Back",blue,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    }
     RECT close=daily_info_close_rect();
     daily_gradient(dc,close,light,RGB(191,213,233));
     daily_edges(dc,close,light,RGB(91,115,146));
@@ -652,17 +722,19 @@ static void daily_info_paint(HDC dc) {
         RECT movement={13,132,DAILY_INFO_W-13,153};
         daily_text(dc,movement,"Players: cannot drop or trade.",ink,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
     }
-    // Blue borders are physical card slots; occupied non-card slots are
-    // existing enchantments. Never fabricate additional enchantable slots.
+    // All four stored socket positions are always visible. Blue means a
+    // physical card slot, amber means an existing enchantment, and a grey
+    // empty non-card field does not imply that it can be enchanted.
     if(daily_info_equipment_&&daily_info_slots_>=0) {
         RECT slotlabel={13,132,107,155};
         char slots[32];snprintf(slots,sizeof(slots),"Card slots: %d",daily_info_slots_);
         daily_text(dc,slotlabel,slots,blue,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
         for(int i=0;i<HRO_EQ_CARD_SLOTS;++i) {
             int occupied=daily_info_instance_known_&&!daily_info_instance_.special&&daily_info_instance_.cards[i]!=0;
-            if(i>=daily_info_slots_&&!occupied)continue;
-            RECT r={111+i*31,132,135+i*31,155};
-            daily_bevel(dc,r,RGB(246,249,252),i<daily_info_slots_?RGB(114,146,176):RGB(170,134,74),light);
+            RECT r=daily_info_socket_rect(i);
+            COLORREF border=i<daily_info_slots_?RGB(114,146,176):occupied?RGB(170,134,74):RGB(178,184,193);
+            COLORREF face=i>=daily_info_slots_&&!occupied?RGB(229,233,238):RGB(246,249,252);
+            daily_bevel(dc,r,face,border,light);
             if(daily_info_socket_icons_[i])daily_bitmap(dc,daily_info_socket_icons_[i],r,1);
             else if(occupied|| (daily_info_instance_known_&&daily_info_instance_.special))
                 daily_text(dc,r,"?",shadow,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
@@ -711,10 +783,12 @@ static void daily_info_paint(HDC dc) {
     daily_bevel(dc,down,RGB(227,237,247),light,shadow);
     daily_text(dc,up,"^",daily_info_max_scroll_?blue:shadow,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
     daily_text(dc,down,"v",daily_info_max_scroll_?blue:shadow,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-    if (daily_info_status_[0] || daily_info_text_.nav_count) {
+    int sockets=0;
+    for(int i=0;i<HRO_EQ_CARD_SLOTS;++i)if(daily_info_socket_item(i))sockets=1;
+    if (daily_info_status_[0] || daily_info_text_.nav_count || sockets) {
         RECT status={13,448,DAILY_INFO_W-13,467};
         SetTextColor(dc,blue);
-        DrawTextW(dc,daily_info_status_[0]?daily_info_status_:L"Click an NPC link to copy its location.",-1,
+        DrawTextW(dc,daily_info_status_[0]?daily_info_status_:sockets?L"Click a filled slot to inspect.":L"Click an NPC link to copy its location.",-1,
             &status,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);
     }
     SelectObject(dc,previous);
@@ -732,18 +806,30 @@ static LRESULT CALLBACK daily_info_window_proc(HWND window, UINT message, WPARAM
 	if (message == WM_SETCURSOR && LOWORD(l)==HTCLIENT) {
 		POINT cursor; RECT area;
 		GetCursorPos(&cursor); ScreenToClient(window,&cursor); GetClientRect(window,&area);
-		int link=area.right>0 && area.bottom>0 ?
-			daily_info_link_at(cursor.x*DAILY_INFO_W/area.right,cursor.y*DAILY_INFO_H/area.bottom):0;
-		SetCursor(LoadCursor(NULL,link?IDC_HAND:IDC_ARROW)); return TRUE;
+		int clickable=0;
+		if(area.right>0&&area.bottom>0) {
+			int x=cursor.x*DAILY_INFO_W/area.right,y=cursor.y*DAILY_INFO_H/area.bottom;
+			clickable=daily_info_link_at(x,y)||daily_info_socket_at(x,y)>=0||
+				(daily_info_parent_.valid&&daily_hit(daily_info_back_rect(),x,y));
+		}
+		SetCursor(LoadCursor(NULL,clickable?IDC_HAND:IDC_ARROW)); return TRUE;
 	}
-	if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP) {
+	if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_RBUTTONUP) {
 		RECT area; GetClientRect(window,&area);
 		if (!area.right || !area.bottom) return 0;
 		int x = (int)(short)LOWORD(l)*DAILY_INFO_W/area.right;
 		int y = (int)(short)HIWORD(l)*DAILY_INFO_H/area.bottom;
+		if (message == WM_RBUTTONUP) {
+			int slot=daily_info_socket_at(x,y),link=daily_info_link_at(x,y);
+			if(slot>=0)daily_info_open_socket(slot);
+			else if(link>=DAILY_INFO_SOCKET_LINK_BASE&&link<DAILY_INFO_SOCKET_LINK_BASE+HRO_EQ_CARD_SLOTS)
+				daily_info_activate_link(link);
+			return 0;
+		}
 		if (message == WM_LBUTTONDOWN) {
 			daily_info_position_.swallow_up = 0;
-			daily_drag_begin(window,&daily_info_position_,x,y,daily_info_close_rect());
+			if(!daily_info_parent_.valid||!daily_hit(daily_info_back_rect(),x,y))
+				daily_drag_begin(window,&daily_info_position_,x,y,daily_info_close_rect());
 			return 0;
 		}
 		if (daily_info_position_.swallow_up) {
@@ -751,7 +837,10 @@ static LRESULT CALLBACK daily_info_window_proc(HWND window, UINT message, WPARAM
 			daily_drag_end(window,&daily_info_position_);
 			return 0;
 		}
+		int socket=daily_info_socket_at(x,y);
 		if (daily_hit(daily_info_close_rect(),x,y)) daily_info_close();
+		else if(daily_info_parent_.valid&&daily_hit(daily_info_back_rect(),x,y))daily_info_return_parent();
+		else if(socket>=0)daily_info_open_socket(socket);
 		else if (daily_hit(daily_info_up_rect(),x,y)) daily_info_scroll(-36);
 		else if (daily_hit(daily_info_down_rect(),x,y)) daily_info_scroll(36);
 		else if (x >= DAILY_INFO_SCROLL_X && x < DAILY_INFO_SCROLL_X+16 && y >= DAILY_INFO_TRACK_TOP &&
