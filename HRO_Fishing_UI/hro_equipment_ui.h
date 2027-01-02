@@ -27,6 +27,11 @@ static uint32_t equip_ui_serial_,equip_ui_step_;
 static RECT equip_rows_rect_,equip_results_rect_,equip_lines_rect_,equip_primary_rect_,equip_close_rect_;
 static RECT equip_catalog_link_,equip_catalog_rect_;
 static int equip_catalog_open_,equip_catalog_scroll_;
+static uint32_t equip_catalog_item_,equip_catalog_page_;
+static int equip_catalog_detail_scroll_,equip_catalog_detail_max_;
+static RECT equip_catalog_detail_rect_,equip_catalog_prev_,equip_catalog_next_,equip_catalog_back_;
+static HroEqCatalogDetail equip_catalog_detail_;
+static unsigned long equip_seen_detail_generation_;
 #define EQ_HIT_MAX (HRO_EQ_MAX_ROWS+HRO_EQ_PREVIEW_ROWS+HRO_EQ_MAX_LINES)
 typedef struct EquipItemHit {
 	RECT icon,row;
@@ -187,24 +192,101 @@ static void equip_catalog_warm_icons(int first,int count) {
 }
 static void equip_catalog_toggle(HWND window,int open) {
 	equip_catalog_open_=open;
+	equip_catalog_item_=equip_catalog_page_=0;equip_catalog_detail_scroll_=0;
 	equip_catalog_scroll_=0;equip_item_hit_count_=0;
 	daily_info_close_equipment(window);
 	InvalidateRect(window,NULL,FALSE);
 }
+static void equip_catalog_select(HWND window,uint32_t item,uint32_t page) {
+	if(!equip_catalog_query(equip_view_.serial,equip_view_.step,item,page))return;
+	equip_catalog_item_=item;equip_catalog_page_=page;equip_catalog_detail_scroll_=0;
+	equip_item_hit_count_=0;daily_info_close_equipment(window);
+	InvalidateRect(window,NULL,FALSE);
+}
+static int equip_catalog_detail_matches(void) {
+	return equip_catalog_item_&&equip_catalog_detail_.item==equip_catalog_item_&&
+		equip_catalog_detail_.page==equip_catalog_page_&&equip_catalog_detail_.step==equip_view_.step;
+}
+static void equip_catalog_draw_details(HDC dc,RECT pane) {
+	SetRectEmpty(&equip_catalog_prev_);SetRectEmpty(&equip_catalog_next_);
+	const HroEqCatalogDetail* d=&equip_catalog_detail_;
+	const int matches=equip_catalog_detail_matches();
+	RECT nav={pane.left,pane.bottom-30,pane.right,pane.bottom};
+	pane.bottom=nav.top-2;equip_catalog_detail_rect_=pane;
+	equip_fill(dc,pane,RGB(250,252,252));equip_border(dc,pane,RGB(181,199,206));
+	equip_catalog_detail_max_=0;
+	if(!matches||!d->ready) {
+		RECT hint={pane.left+8,pane.top+8,pane.right-8,pane.bottom-8};
+		equip_text(dc,hint,matches&&d->failed?"Details unavailable. Click the equipment again to retry.":
+			"Loading requirements and possible results...",RGB(95,115,123),DT_WORDBREAK);
+		if(matches&&d->failed) {
+			SetRect(&equip_catalog_next_,nav.right-75,nav.top+2,nav.right-2,nav.bottom-2);
+			equip_button(dc,equip_catalog_next_,"Retry",1,0);
+		}
+		return;
+	}
+	int heights[HRO_EQ_DETAIL_MAX],total=8;
+	for(uint32_t i=0;i<d->count;++i) {
+		char plain[HRO_EQ_TEXT];equip_plain(d->lines[i].text,plain,sizeof(plain));
+		heights[i]=equip_detail_height(dc,pane.right-pane.left-12,&d->lines[i],plain);
+		total+=heights[i];
+	}
+	int visible=pane.bottom-pane.top-2;
+	equip_catalog_detail_max_=total>visible?total-visible:0;
+	if(equip_catalog_detail_scroll_>equip_catalog_detail_max_)equip_catalog_detail_scroll_=equip_catalog_detail_max_;
+	int y=pane.top+4-equip_catalog_detail_scroll_,saved=SaveDC(dc);
+	if(saved) {
+		RECT clip={pane.left+1,pane.top+1,pane.right-8,pane.bottom-1};
+		IntersectClipRect(dc,clip.left,clip.top,clip.right,clip.bottom);
+		for(uint32_t i=0;i<d->count;++i) {
+			const HroEqLine* line=&d->lines[i];int h=heights[i];
+			if(y+h>pane.top&&y<pane.bottom) {
+				RECT row={pane.left+1,y,pane.right-8,y+h};
+				RECT icon={pane.left+6,y+2,pane.left+33,y+29};
+				equip_icon(dc,icon,line->item);
+				equip_add_item_hit(icon,row,clip,line->item,line->text,0);
+				RECT text={pane.left+(line->item?40:8),y+3,pane.right-12,y+h-2};
+				char plain[HRO_EQ_TEXT];equip_plain(line->text,plain,sizeof(plain));
+				equip_text(dc,text,plain,RGB(33,50,59),DT_WORDBREAK);
+			}
+			y+=h;
+		}
+		RestoreDC(dc,saved);
+	}
+	equip_scroll_thumb(dc,pane,equip_catalog_detail_scroll_,total,visible);
+	if(d->pages>1) {
+		SetRect(&equip_catalog_prev_,nav.left+2,nav.top+2,nav.left+61,nav.bottom-2);
+		SetRect(&equip_catalog_next_,nav.right-61,nav.top+2,nav.right-2,nav.bottom-2);
+		equip_button(dc,equip_catalog_prev_,"Previous",d->page>0,0);
+		equip_button(dc,equip_catalog_next_,"Next",d->page+1<d->pages,0);
+		char page[48];snprintf(page,sizeof(page),"%u / %u",d->page+1,d->pages);
+		RECT mid={equip_catalog_prev_.right,nav.top,equip_catalog_next_.left,nav.bottom};
+		equip_text(dc,mid,page,RGB(73,95,106),DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+	}
+}
+
 static void equip_draw_catalog(HDC dc,RECT r,RECT footer) {
 	const int auto_open=hro_eq_catalog_auto_open(&equip_view_);
 	SetRectEmpty(&equip_rows_rect_);SetRectEmpty(&equip_results_rect_);SetRectEmpty(&equip_lines_rect_);
 	SetRectEmpty(&equip_primary_rect_);SetRectEmpty(&equip_catalog_link_);
-	RECT label={10,EQ_HEADER+3,r.right-10,55};
-	equip_text(dc,label,"COMPATIBLE EQUIPMENT",RGB(48,85,104),DT_LEFT|DT_SINGLELINE|DT_VCENTER);
-	if(auto_open) {
-		RECT hint={10,55,r.right-10,76};
+	SetRectEmpty(&equip_catalog_back_);SetRectEmpty(&equip_catalog_detail_rect_);
+	SetRectEmpty(&equip_catalog_prev_);SetRectEmpty(&equip_catalog_next_);
+	int selected=equip_catalog_item_&&equip_view_.catalog_query;
+	int separate=selected&&r.right>=580;
+	int show_list=!selected||separate;
+	int split=separate?r.right*42/100:r.right-10;
+	RECT label={10,EQ_HEADER+3,split,55};
+	if(show_list)equip_text(dc,label,"COMPATIBLE EQUIPMENT",RGB(48,85,104),DT_LEFT|DT_SINGLELINE|DT_VCENTER);
+	if(auto_open&&show_list) {
+		RECT hint={10,55,split,76};
 		char reason[HRO_EQ_TEXT]="No eligible equipment for this operation.";
 		if(equip_view_.line_count==1&&!equip_view_.lines[0].item)
 			equip_plain(equip_view_.lines[0].text,reason,sizeof(reason));
 		equip_text(dc,hint,reason,RGB(95,115,123),DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
 	}
-	RECT pane={10,auto_open?79:57,r.right-10,r.bottom-EQ_FOOTER-8};
+	RECT pane={10,auto_open?79:57,split,r.bottom-EQ_FOOTER-8};
+	SetRectEmpty(&equip_catalog_rect_);
+	if(show_list) {
 	equip_catalog_rect_=pane;
 	equip_fill(dc,pane,RGB(250,252,252));equip_border(dc,pane,RGB(181,199,206));
 	int page=equip_page(pane,EQ_CATALOG_ROW),max=equip_max_scroll((int)equip_view_.catalog_count,page);
@@ -214,7 +296,7 @@ static void equip_draw_catalog(HDC dc,RECT r,RECT footer) {
 		int i=equip_catalog_scroll_+j;if(i>=(int)equip_view_.catalog_count)break;
 		const HroEqCatalogItem* e=&equip_view_.catalog[i];
 		RECT cell={pane.left+2,pane.top+2+j*EQ_CATALOG_ROW,pane.right-(max?9:2),pane.top+2+(j+1)*EQ_CATALOG_ROW-2};
-		equip_fill(dc,cell,j&1?RGB(239,246,248):RGB(250,252,252));
+		equip_fill(dc,cell,e->item==equip_catalog_item_?RGB(195,222,235):j&1?RGB(239,246,248):RGB(250,252,252));
 		equip_border(dc,cell,RGB(224,233,237));
 		RECT icon={cell.left+5,cell.top+5,cell.left+31,cell.bottom-5};
 		equip_icon(dc,icon,e->item);
@@ -226,11 +308,32 @@ static void equip_draw_catalog(HDC dc,RECT r,RECT footer) {
 			DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
 	}
 	equip_scroll_thumb(dc,pane,equip_catalog_scroll_,(int)equip_view_.catalog_count,page);
+	}
+	if(selected) {
+		RECT detail_label={separate?split+10:10,EQ_HEADER+3,r.right-10,55};
+		equip_text(dc,detail_label,equip_view_.kind==2?"POSSIBLE RESULTS & REQUIREMENTS":"ENCHANTMENTS & REQUIREMENTS",
+			RGB(48,85,104),DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
+		const char* chosen="";
+		for(uint32_t i=0;i<equip_view_.catalog_count;++i)
+			if(equip_view_.catalog[i].item==equip_catalog_item_){chosen=equip_view_.catalog[i].name;break;}
+		RECT chosen_label={detail_label.left,55,r.right-10,76};
+		equip_text(dc,chosen_label,chosen,RGB(33,50,59),DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
+		RECT detail={detail_label.left,79,r.right-10,r.bottom-EQ_FOOTER-8};
+		equip_catalog_draw_details(dc,detail);
+	}
 	equip_fill(dc,footer,RGB(222,232,236));
+	if(selected) {
+		SetRect(&equip_catalog_back_,10,r.bottom-33,110,r.bottom-8);
+		equip_button(dc,equip_catalog_back_,"Back to list",1,0);
+	}else if(equip_view_.catalog_query) {
+		RECT tip={auto_open?10:118,r.bottom-36,r.right-(auto_open?118:10),r.bottom-4};
+		equip_text(dc,tip,"Click an equipment name to view its requirements.",RGB(73,95,106),
+			DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+	}
 	if(auto_open) {
 		SetRect(&equip_primary_rect_,r.right-110,r.bottom-33,r.right-10,r.bottom-8);
 		equip_button(dc,equip_primary_rect_,equip_ui_failed_?"Dismiss":"OK",!equip_ui_pending_,1);
-	}else {
+	}else if(!selected) {
 		SetRect(&equip_catalog_link_,10,r.bottom-33,110,r.bottom-8);
 		equip_button(dc,equip_catalog_link_,"Back",!equip_ui_pending_&&!equip_ui_failed_,0);
 	}
@@ -400,7 +503,8 @@ static LRESULT CALLBACK equip_window_proc(HWND window,UINT msg,WPARAM w,LPARAM l
 	case WM_SETCURSOR:
 		if(LOWORD(l)==HTCLIENT) {
 			POINT cursor;GetCursorPos(&cursor);ScreenToClient(window,&cursor);
-			SetCursor(LoadCursor(NULL,equip_item_at(cursor,1)?IDC_HAND:IDC_ARROW));return TRUE;
+			SetCursor(LoadCursor(NULL,(equip_item_at(cursor,1)||
+				(equip_catalog_open_&&equip_view_.catalog_query&&PtInRect(&equip_catalog_rect_,cursor)&&equip_item_at(cursor,0)))?IDC_HAND:IDC_ARROW));return TRUE;
 		}
 		break;
 	case WM_RBUTTONUP:
@@ -417,7 +521,19 @@ static LRESULT CALLBACK equip_window_proc(HWND window,UINT msg,WPARAM w,LPARAM l
 		}
 		if(equip_catalog_open_&&hro_eq_catalog_available(&equip_view_)) {
 			if(PtInRect(&equip_primary_rect_,pt)&&hro_eq_catalog_auto_open(&equip_view_))equip_request_close();
-			else equip_inspect(window,equip_item_at(pt,0));
+			else if(PtInRect(&equip_catalog_back_,pt)) {
+				equip_catalog_item_=equip_catalog_page_=0;equip_catalog_detail_scroll_=0;
+				equip_item_hit_count_=0;InvalidateRect(window,NULL,FALSE);
+			}else if(equip_catalog_item_&&equip_catalog_detail_matches()&&PtInRect(&equip_catalog_prev_,pt)) {
+				if(equip_catalog_detail_.ready&&equip_catalog_page_)equip_catalog_select(window,equip_catalog_item_,equip_catalog_page_-1);
+			}else if(equip_catalog_item_&&equip_catalog_detail_matches()&&PtInRect(&equip_catalog_next_,pt)) {
+				if(equip_catalog_detail_.failed)equip_catalog_select(window,equip_catalog_item_,equip_catalog_page_);
+				else if(equip_catalog_detail_.ready&&equip_catalog_page_+1<equip_catalog_detail_.pages)
+					equip_catalog_select(window,equip_catalog_item_,equip_catalog_page_+1);
+			}else if(equip_view_.catalog_query&&PtInRect(&equip_catalog_rect_,pt)&&!equip_item_at(pt,1)) {
+				const EquipItemHit* hit=equip_item_at(pt,0);
+				if(hit&&!equip_ui_pending_&&!equip_ui_failed_)equip_catalog_select(window,hit->item,0);
+			}else equip_inspect(window,equip_item_at(pt,0));
 			return 0;
 		}
 		// Inspecting never submits an NPC response. Row clicks still select,
@@ -478,6 +594,12 @@ static LRESULT CALLBACK equip_window_proc(HWND window,UINT msg,WPARAM w,LPARAM l
 		POINT cursor=pt;ScreenToClient(window,&cursor);
 		int delta=(short)HIWORD(w)>0?-1:1;
 		if(equip_catalog_open_&&hro_eq_catalog_available(&equip_view_)) {
+			if(equip_catalog_item_&&PtInRect(&equip_catalog_detail_rect_,cursor)) {
+				equip_catalog_detail_scroll_+=delta*38;
+				if(equip_catalog_detail_scroll_<0)equip_catalog_detail_scroll_=0;
+				if(equip_catalog_detail_scroll_>equip_catalog_detail_max_)equip_catalog_detail_scroll_=equip_catalog_detail_max_;
+				equip_item_hit_count_=0;InvalidateRect(window,NULL,FALSE);return 0;
+			}
 			int max=equip_max_scroll((int)equip_view_.catalog_count,equip_page(equip_catalog_rect_,EQ_CATALOG_ROW));
 			equip_catalog_scroll_+=delta;if(equip_catalog_scroll_<0)equip_catalog_scroll_=0;if(equip_catalog_scroll_>max)equip_catalog_scroll_=max;
 		}else if(equip_layout_.count&&PtInRect(&equip_rows_rect_,cursor)) {
@@ -524,6 +646,7 @@ static void equip_update_window(void) {
 	if(!equip_window_)return;
 	unsigned long prev=equip_seen_generation_;
 	int active=equip_snapshot(&equip_view_,&equip_seen_generation_,&equip_ui_pending_,&equip_ui_failed_);
+	int detail_changed=equip_catalog_detail_snapshot(&equip_catalog_detail_,&equip_seen_detail_generation_);
 	if(!active||!equip_was_active_||equip_view_.serial!=equip_ui_serial_||equip_view_.step!=equip_ui_step_) {
 		daily_info_close_equipment(equip_window_);equip_item_hit_count_=0;
 	}
@@ -532,6 +655,7 @@ static void equip_update_window(void) {
 		equip_ui_serial_=equip_view_.serial;equip_ui_step_=equip_view_.step;
 		hro_eq_present(&equip_view_,&equip_layout_);
 		equip_catalog_open_=hro_eq_catalog_auto_open(&equip_view_);equip_catalog_scroll_=0;
+		equip_catalog_item_=equip_catalog_page_=0;equip_catalog_detail_scroll_=0;
 		equip_selected_=equip_result_selected_=-1;equip_result_scroll_=equip_row_scroll_=equip_line_scroll_=equip_line_scroll_max_=0;
 	}
 	equip_was_active_=active;
@@ -546,7 +670,7 @@ static void equip_update_window(void) {
 	/* Small acknowledgement/error panels should not occupy half the game.
 	 * Long result text retains the full scrollable body. */
 	if(equip_catalog_open_&&hro_eq_catalog_available(&equip_view_)) {
-		target_width=EQ_W;target_height=420;
+		target_width=equip_catalog_item_?760:EQ_W;target_height=equip_catalog_item_?510:420;
 	} else if(equip_view_.type==HRO_EQ_CLOSE&&equip_view_.line_count<=3) {
 		target_width=440;target_height=190;
 	} else if(!equip_layout_.direct&&equip_layout_.count&&equip_layout_.count<=3&&equip_view_.line_count<=4) {
@@ -558,7 +682,7 @@ static void equip_update_window(void) {
 	int y=equip_positioned_?equip_move_y_:(r.bottom-height)/2;
 	if(x<0)x=0;if(y<0)y=0;if(x>r.right-width)x=r.right-width;if(y>r.bottom-height)y=r.bottom-height;
 	RECT current;GetWindowRect(equip_window_,&current);
-	int changed=prev!=equip_seen_generation_||!IsWindowVisible(equip_window_);
+	int changed=prev!=equip_seen_generation_||detail_changed||!IsWindowVisible(equip_window_);
 	if(changed||current.left!=origin.x+x||current.top!=origin.y+y||current.right-current.left!=width||current.bottom-current.top!=height) {
 		SetWindowPos(equip_window_,NULL,origin.x+x,origin.y+y,width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW|SWP_NOZORDER);
 		InvalidateRect(equip_window_,NULL,FALSE);

@@ -382,6 +382,53 @@ int main(void) {
         step_start=GetTickCount();do {pump();Sleep(25);}while(IsWindowVisible(equipment_)&&GetTickCount()-step_start<3000);
         if(IsWindowVisible(equipment_))return fail("catalogue still visible");
         puts("PASS: compatibility catalogue opens locally, inspects unavailable items, Back preserves action ordinal, no-eligible result opens close-only list.");
+        /* A new server advertises read-only queries explicitly. Clicking
+           a missing equipment name emits only the 22-byte query, never
+           a native select/Apply or close. Right click remains item info. */
+        const char* consult[]={
+            "HROEQUIP|B|100|1234|1;","HROEQUIP|G|100|1|1;",
+            "HROEQUIP|C|100|450172|0|4E6562756C612053756974|4E6F74206F776E6564;",
+            "HROEQUIP|F|100|1;","HROEQUIP|A|100|1|3|0;","HROEQUIP|E|100|1;"
+        };
+        for(unsigned i=0;i<sizeof(consult)/sizeof(consult[0]);++i)
+            if(!filtered(sender,receiver,consult[i]))return fail("consultation catalogue");
+        step_start=GetTickCount();
+        do {pump();Sleep(25);GetClientRect(equipment_,&client);}while((!IsWindowVisible(equipment_)||client.bottom<380)&&GetTickCount()-step_start<3000);
+        if(!IsWindowVisible(equipment_)||client.bottom<380)return fail("consultation visible");
+        UpdateWindow(equipment_);
+        SendMessageA(equipment_,WM_RBUTTONUP,0,MAKELPARAM(80,100));
+        if(!wait_equipment_info("Nebula Suit"))return fail("consultation right-click preserves item information");
+        SendMessageA(info_,WM_CLOSE,0,0);
+        queued=0;if(ioctlsocket(sender,FIONREAD,&queued)||queued)return fail("consultation right-click sent traffic");
+        UpdateWindow(equipment_);
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(80,100));
+        if(!wait_bytes(sender,22))return fail("catalogue detail query");
+        unsigned char query[22];n=recv(sender,(char*)query,sizeof(query),0);
+        const unsigned char expected_query[]={0xfe,0x0c,100,0,0,0,1,0,0,0,0x7c,0xde,0x06,0x00,0,0,0,0};
+        if(n!=22||memcmp(query,expected_query,sizeof(expected_query)))return fail("catalogue query fields");
+        unsigned req=(unsigned)query[18]|((unsigned)query[19]<<8)|((unsigned)query[20]<<16)|((unsigned)query[21]<<24);
+        char detail_record[180];
+        snprintf(detail_record,sizeof(detail_record),"HROEQUIP|Q|100|%u|1|450172|0|1|1;",req);
+        if(!filtered(sender,receiver,detail_record))return fail("catalogue detail heading");
+        snprintf(detail_record,sizeof(detail_record),"HROEQUIP|D|100|%u|450173|526573756C743A204E6562756C612041726D6F72;",req);
+        if(!filtered(sender,receiver,detail_record))return fail("catalogue detail result");
+        snprintf(detail_record,sizeof(detail_record),"HROEQUIP|Z|100|%u;",req);
+        if(!filtered(sender,receiver,detail_record))return fail("catalogue detail end");
+        step_start=GetTickCount();do {pump();Sleep(25);GetClientRect(equipment_,&client);}while(GetTickCount()-step_start<400);
+        UpdateWindow(equipment_);
+        int query_icon_x=client.right>=580?client.right*42/100+25:25;
+        SendMessageA(equipment_,WM_RBUTTONUP,0,MAKELPARAM(query_icon_x,95));
+        if(!wait_equipment_info("Result: Nebula Armor"))return fail("catalogue detail material/result inspection");
+        SendMessageA(info_,WM_CLOSE,0,0);
+        queued=0;if(ioctlsocket(sender,FIONREAD,&queued)||queued)return fail("catalogue detail inspection sent traffic");
+        UpdateWindow(equipment_);
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-60,client.bottom-22));
+        if(!wait_bytes(sender,6))return fail("consultation OK");
+        n=recv(sender,(char*)choose,sizeof(choose),0);
+        if(n!=6||memcmp(choose,expected_close,6))return fail("consultation preserved close-only route");
+        step_start=GetTickCount();do {pump();Sleep(25);}while(IsWindowVisible(equipment_)&&GetTickCount()-step_start<3000);
+        if(IsWindowVisible(equipment_))return fail("consultation still visible");
+        puts("PASS: missing equipment requests read-only details, result inspection remains local and OK closes the original action.");
         /* Single-window YAML mode: two targets, one shared preview,
            no outgoing packet when either row is selected locally. */
         const char* inline_page[]={

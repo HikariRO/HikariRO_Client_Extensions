@@ -11,7 +11,9 @@ static SOCKET equip_socket_=INVALID_SOCKET;
 static SOCKET equip_cap_socket_=INVALID_SOCKET;
 static int equip_visible_,equip_pending_,equip_failed_;
 static DWORD equip_pending_started_;
-static unsigned long equip_generation_;
+static unsigned long equip_generation_,equip_detail_generation_;
+static uint32_t equip_detail_request_id_;
+static DWORD equip_detail_started_,equip_detail_last_sent_;
 
 static void equip_record(void* context,const char* record) {
 	SOCKET socket=*(SOCKET*)context;
@@ -32,17 +34,20 @@ static void equip_record(void* context,const char* record) {
 		if(begin) equip_cap_socket_=socket;
 		equip_visible_=equip_pending_=equip_failed_=0;
 		equip_socket_=socket;
-		++equip_generation_;
+		++equip_generation_;++equip_detail_generation_;
 	}else if(event==1) {
 		equip_current_=equip_protocol_.work;
 		equip_socket_=socket;equip_visible_=1;equip_pending_=equip_failed_=0;
-		++equip_generation_;
+		++equip_generation_;++equip_detail_generation_;
+	}else if(event==3) {
+		++equip_detail_generation_;
 	}
 }
 
 static void equip_invalidate_locked(void) {
 	equip_visible_=equip_pending_=equip_failed_=0;
 	equip_protocol_.valid=0;++equip_generation_;
+	memset(&equip_protocol_.detail,0,sizeof(equip_protocol_.detail));++equip_detail_generation_;
 }
 
 /* A classic NPC dialog or server-forced close invalidates a previous visual
@@ -116,7 +121,7 @@ static void equip_disconnected(SOCKET socket) {
 	if(socket==equip_cap_socket_) equip_cap_socket_=INVALID_SOCKET;
 	if(socket==equip_socket_) {
 		equip_socket_=INVALID_SOCKET;equip_visible_=equip_pending_=equip_failed_=0;
-		memset(&equip_protocol_,0,sizeof(equip_protocol_));++equip_generation_;
+		memset(&equip_protocol_,0,sizeof(equip_protocol_));++equip_generation_;++equip_detail_generation_;
 	}
 	ReleaseSRWLockExclusive(&equip_lock_);
 }
@@ -151,7 +156,7 @@ static void equip_submit(uint32_t serial,uint32_t step,uint32_t choice) {
 	if(!n) {ReleaseSRWLockExclusive(&equip_lock_);return;}
 	equip_pending_=1;equip_pending_started_=GetTickCount();
 	if(equip_send(equip_socket_,packet,n)) {
-		hro_eq_after_reply(&equip_protocol_);
+		hro_eq_after_reply(&equip_protocol_);++equip_detail_generation_;
 		if(equip_current_.type==HRO_EQ_CLOSE||choice==255) {
 			equip_visible_=equip_pending_=0;equip_protocol_.valid=0;
 		}
@@ -160,6 +165,41 @@ static void equip_submit(uint32_t serial,uint32_t step,uint32_t choice) {
 	}
 	++equip_generation_;
 	ReleaseSRWLockExclusive(&equip_lock_);
+}
+
+/* Read-only request. Do not set equip_pending_, alter application ordinals
+ * or resend a failed application. Older servers never advertise F|1. */
+static int equip_catalog_query(uint32_t serial,uint32_t step,uint32_t item,uint32_t page) {
+	int sent=0;
+	AcquireSRWLockExclusive(&equip_lock_);
+	DWORD now=GetTickCount();
+	if(equip_visible_&&!equip_pending_&&!equip_failed_&&equip_socket_!=INVALID_SOCKET&&
+		equip_socket_==equip_cap_socket_&&serial==equip_current_.serial&&step==equip_current_.step&&
+		(!equip_detail_last_sent_||now-equip_detail_last_sent_>=200u)) {
+		unsigned char packet[HRO_EQ_DETAIL_REQUEST_SIZE];
+		if(++equip_detail_request_id_==0)++equip_detail_request_id_;
+		if(hro_eq_detail_request(&equip_protocol_,item,page,equip_detail_request_id_,packet)) {
+			equip_detail_started_=equip_detail_last_sent_=now;
+			sent=1;
+			if(!equip_send(equip_socket_,packet,sizeof(packet))) {
+				equip_protocol_.detail.pending=0;equip_protocol_.detail.failed=1;
+			}
+			++equip_detail_generation_;
+		}
+	}
+	ReleaseSRWLockExclusive(&equip_lock_);return sent;
+}
+static int equip_catalog_detail_snapshot(HroEqCatalogDetail* detail,unsigned long* generation) {
+	int changed=0;
+	AcquireSRWLockExclusive(&equip_lock_);
+	if(equip_protocol_.detail.pending&&GetTickCount()-equip_detail_started_>=5000u) {
+		equip_protocol_.detail.pending=equip_protocol_.detail.building=0;
+		equip_protocol_.detail.failed=1;++equip_detail_generation_;
+	}
+	if(*generation!=equip_detail_generation_) {
+		*detail=equip_protocol_.detail;*generation=equip_detail_generation_;changed=1;
+	}
+	ReleaseSRWLockExclusive(&equip_lock_);return changed;
 }
 
 static int equip_snapshot(HroEqView* view,unsigned long* generation,int* pending,int* failed) {

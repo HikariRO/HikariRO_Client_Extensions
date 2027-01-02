@@ -370,7 +370,67 @@ static void instance_snapshot_test(void) {
 	hro_eq_record(&p,"B|10|1234|2");assert(hro_eq_base_slots(&p.work,450172)==-1);
 }
 
+static void catalogue_detail_tests(void) {
+	static HroEqProtocol q;
+	unsigned char packet[HRO_EQ_DETAIL_REQUEST_SIZE],reply[7];
+	assert(hro_eq_record(&q,"B|101|99|1")==2);
+	hro_eq_record(&q,"G|101|2|1");
+	hro_eq_record(&q,"C|101|450172|0|4974656D2041|4E6F7420696E20696E76656E746F7279");
+	hro_eq_record(&q,"C|101|450173|2|4974656D2042|556E6571756970");
+	hro_eq_record(&q,"A|101|1|3|0");
+	assert(hro_eq_record(&q,"E|101|1")==1);
+	/* Old servers are never sent a private request. */
+	assert(!hro_eq_detail_request(&q,450172,0,9,packet));
+	/* Use a new session with advertised feature and an eligible menu. */
+	assert(hro_eq_record(&q,"B|102|99|1")==2);
+	hro_eq_record(&q,"G|102|2|0");
+	hro_eq_record(&q,"C|102|450172|0|4974656D2041|4E6F7420696E20696E76656E746F7279");
+	hro_eq_record(&q,"C|102|450173|1|4974656D2042|456C696769626C65");
+	hro_eq_record(&q,"F|102|1");
+	hro_eq_record(&q,"A|102|1|1|1");hro_eq_record(&q,"R|102|1|1|43616E63656C");
+	assert(hro_eq_record(&q,"E|102|1")==1);
+	assert(q.work.catalog_query);
+	assert(!hro_eq_detail_request(&q,450174,0,10,packet));
+	assert(hro_eq_detail_request(&q,450172,0,10,packet));
+	assert(packet[0]==0xfe&&packet[1]==0x0c&&packet[2]==102&&packet[6]==1&&packet[18]==10);
+	assert(packet[10]==(450172&255)&&packet[11]==((450172>>8)&255));
+	assert(!hro_eq_record(&q,"Q|101|10|1|450172|0|2|2")); /* stale session */
+	assert(!hro_eq_record(&q,"Q|102|9|1|450172|0|2|2")); /* stale click */
+	assert(!hro_eq_record(&q,"Q|102|10|1|450172|0|2|2"));
+	assert(!hro_eq_record(&q,"D|102|10|777|436F73743A20"));
+	assert(!hro_eq_record(&q,"U|102|10|0|313030205A656E79"));
+	assert(!hro_eq_record(&q,"D|102|10|0|5265736574"));
+	assert(!q.detail.ready);
+	assert(hro_eq_record(&q,"Z|102|10")==3);
+	assert(q.detail.ready&&q.detail.count==2&&q.detail.pages==2);
+	assert(!strcmp(q.detail.lines[0].text,"Cost: 100 Zeny"));
+	assert(q.published&&q.work.step==1&&hro_eq_reply(&q.work,1,reply)==7&&reply[6]==1);
+	/* Quickly changed row: late response from old request is ignored. */
+	assert(hro_eq_detail_request(&q,450173,1,11,packet));
+	assert(!hro_eq_record(&q,"Z|102|10"));
+	assert(!hro_eq_record(&q,"Q|102|11|1|450173|1|2|2"));
+	assert(!hro_eq_record(&q,"D|102|11|0|41"));
+	assert(hro_eq_record(&q,"Z|102|11")==3&&q.detail.failed&&!q.detail.ready);
+	assert(hro_eq_detail_request(&q,450173,1,12,packet));
+	assert(!hro_eq_record(&q,"Q|102|12|1|450173|1|2|1"));
+	assert(!hro_eq_record(&q,"D|102|12|0|42"));
+	assert(hro_eq_record(&q,"Z|102|12")==3&&q.detail.ready&&q.detail.page==1);
+	hro_eq_after_reply(&q);
+	assert(!q.detail.ready&&!hro_eq_detail_request(&q,450173,0,13,packet));
+	/* No eligible target: the close-only catalogue can be consulted too. */
+	hro_eq_record(&q,"B|103|88|2");hro_eq_record(&q,"G|103|1|1");
+	hro_eq_record(&q,"C|103|450172|0|4974656D|4E6F7420696E20696E76656E746F7279");
+	hro_eq_record(&q,"F|103|1");hro_eq_record(&q,"A|103|1|3|0");
+	assert(hro_eq_record(&q,"E|103|1")==1&&hro_eq_detail_request(&q,450172,0,14,packet));
+	assert(!hro_eq_record(&q,"Q|103|14|1|450172|0|1|1"));
+	assert(!hro_eq_record(&q,"D|103|14|0|41"));
+	assert(hro_eq_record(&q,"Z|103|14")==3&&q.detail.ready);
+	assert(hro_eq_reply(&q.work,0,reply)==6&&reply[0]==0x46);
+	hro_eq_record(&q,"X|103");assert(!q.detail.ready);
+}
+
 int main(void) {
+	catalogue_detail_tests();
 	filter_test();instance_snapshot_test();
 	presentation_test();inline_preview_test();row_preview_test();grouped_preview_test();catalog_test();
 	HroEqWire wire={0};unsigned char raw[96];

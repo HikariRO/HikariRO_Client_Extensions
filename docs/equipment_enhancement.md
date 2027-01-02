@@ -209,3 +209,24 @@ owned window. Closing the window or switching the source equipment
 discards the parent. There are no new packets or map-server changes.
 The Windows integration regression exercises empty slots, card and
 enchantment inspection, description links, Back, and zero outgoing traffic.
+
+
+## 27.3.13.0: on-demand compatible equipment details
+
+A server advertising F|1 after a complete compatibility catalogue enables
+the new read-only consultation. Click an equipment name to open a two-pane
+catalogue and paged requirements/results view (compact clients show the
+details in a single pane). Click its icon or right-click for itemInfo. Back
+returns to the list and the original published application is unchanged.
+The no-eligible-equipment catalogue is also available for browsing.
+
+The request is a dedicated fixed-length 22-byte HRO packet (0x0cfe),
+containing session serial, existing step, target ID, page and request ID;
+only the matching server capability allows it. Q/D/U/Z responses are staged
+separately, with bounded lines and exact request/session matching. A late,
+incomplete or invalid page cannot publish a partially decoded detail or
+alter the native menu action; a timed-out consultation can be retried
+manually. Application, cancellation and close still use their original
+native NPC packets. There is no polling or automatic retry and no local
+copy of YAML rules. The Windows startup test covers name consultation,
+right-click, result icon inspection and unchanged close-only behavior.

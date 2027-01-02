@@ -15,6 +15,9 @@
 #define HRO_EQ_CATALOG_MAX 512
 #define HRO_EQ_CATALOG_NAME 65
 #define HRO_EQ_CATALOG_REASON 41
+#define HRO_EQ_DETAIL_MAX 24
+#define HRO_EQ_DETAIL_REQUEST_SIZE 22
+#define HRO_EQ_DETAIL_OPCODE 0x0cfe
 /* Catalogue state is presentation only, never an action ordinal. */
 typedef struct HroEqCatalogItem {
 	uint32_t item,status;
@@ -24,6 +27,12 @@ typedef struct HroEqCatalogItem {
 enum HroEqAction { HRO_EQ_MENU=1, HRO_EQ_NEXT=2, HRO_EQ_CLOSE=3 };
 typedef struct HroEqRow { uint32_t item; char text[HRO_EQ_LABEL]; int received; } HroEqRow;
 typedef struct HroEqLine { uint32_t item; char text[HRO_EQ_TEXT]; } HroEqLine;
+/* Separate from the server's published application action. */
+typedef struct HroEqCatalogDetail {
+	uint32_t request,step,item,page,pages,expected,count;
+	int pending,building,ready,failed;
+	HroEqLine lines[HRO_EQ_DETAIL_MAX];
+} HroEqCatalogDetail;
 #define HRO_EQ_PREVIEW_ROWS 32
 typedef struct HroEqRowPreview { uint32_t ordinal,count,gear; HroEqLine lines[HRO_EQ_MAX_LINES]; } HroEqRowPreview;
 #define HRO_EQ_CARD_SLOTS 4
@@ -42,7 +51,7 @@ typedef struct HroEqView {
 	int inline_ready,rows_ready,grouped;
 	uint32_t preview_count;
 	uint32_t catalog_count;
-	int catalog_ready,catalog_auto;
+	int catalog_ready,catalog_auto,catalog_query;
 	HroEqCatalogItem catalog[HRO_EQ_CATALOG_MAX];
 	uint32_t base_count;
 	HroEqBaseInfo base[HRO_EQ_BASE_MAX];
@@ -53,6 +62,7 @@ typedef struct HroEqView {
 } HroEqView;
 typedef struct HroEqProtocol {
 	HroEqView work;
+	HroEqCatalogDetail detail;
 	uint32_t icons[HRO_EQ_MAX_ROWS];
 	int valid, building, published;
 	int preview_phase,row_phase;
@@ -155,7 +165,8 @@ invalid:
  * never changes an ordinal or permits an additional action. */
 static void hro_eq_catalog_invalid(HroEqProtocol* state) {
 	state->catalog_valid=0;state->work.catalog_ready=0;
-	state->work.catalog_auto=0;state->work.catalog_count=0;
+	state->work.catalog_auto=0;state->work.catalog_count=0;state->work.catalog_query=0;
+	memset(&state->detail,0,sizeof(state->detail));
 }
 static void hro_eq_catalog_begin(HroEqProtocol* state,const char* p) {
 	uint32_t n,auto_open;
@@ -185,6 +196,57 @@ static void hro_eq_catalog_record(HroEqProtocol* state,const char* p) {
 invalid:
 	hro_eq_catalog_invalid(state);
 }
+static int hro_eq_detail_request(HroEqProtocol* state,uint32_t item,uint32_t page,uint32_t request,
+	unsigned char out[HRO_EQ_DETAIL_REQUEST_SIZE]) {
+	const HroEqView* v=&state->work;
+	if(!state->valid||!state->published||!v->catalog_query||!v->catalog_ready||!request||page>4096||
+		(v->type!=HRO_EQ_MENU&&v->type!=HRO_EQ_CLOSE))return 0;
+	uint32_t i;
+	for(i=0;i<v->catalog_count;++i)if(v->catalog[i].item==item)break;
+	if(i==v->catalog_count)return 0;
+	HroEqCatalogDetail* d=&state->detail;
+	memset(d,0,sizeof(*d));d->request=request;d->step=v->step;d->item=item;d->page=page;d->pending=1;
+	out[0]=(unsigned char)HRO_EQ_DETAIL_OPCODE;out[1]=(unsigned char)(HRO_EQ_DETAIL_OPCODE>>8);
+	const uint32_t fields[]={v->serial,v->step,item,page,request};
+	for(i=0;i<5;++i)for(uint32_t j=0;j<4;++j)out[2+i*4+j]=(unsigned char)(fields[i]>>(j*8));
+	return 1;
+}
+/* Returns 3 only for a complete detail page, not an NPC action. Old,
+ * malformed, truncated and out-of-order replies cannot change the menu. */
+static int hro_eq_detail_record(HroEqProtocol* state,char kind,const char* p) {
+	HroEqCatalogDetail* d=&state->detail;uint32_t request,step,item,page,pages,count,icon;
+	if(!state->published||!d->pending)return 0;
+	if(!hro_daily_number(&p,&request,kind=='Z'?0:'|')||request!=d->request)return 0;
+	if(kind=='Q') {
+		if(d->building||!hro_daily_number(&p,&step,'|')||step!=d->step||step!=state->work.step||
+			!hro_daily_number(&p,&item,'|')||item!=d->item||
+			!hro_daily_number(&p,&page,'|')||page!=d->page||
+			!hro_daily_number(&p,&pages,'|')||!pages||page>=pages||pages>4097||
+			!hro_daily_number(&p,&count,0)||!count||count>HRO_EQ_DETAIL_MAX)goto invalid;
+		d->expected=count;d->pages=pages;d->count=0;d->building=1;return 0;
+	}
+	if(!d->building)goto invalid;
+	if(kind=='Z') {
+		if(d->count!=d->expected)goto invalid;
+		d->pending=d->building=0;d->ready=1;return 3;
+	}
+	if(!hro_daily_number(&p,&icon,'|'))goto invalid;
+	char text[HRO_EQ_LABEL];
+	if(!hro_eq_decode(p,text,sizeof(text))||!text[0])goto invalid;
+	if(kind=='D') {
+		if(d->count>=d->expected)goto invalid;
+		HroEqLine* l=&d->lines[d->count++];l->item=icon;strcpy(l->text,text);
+	}else {
+		if(!d->count||icon)goto invalid;
+		HroEqLine* l=&d->lines[d->count-1];size_t a=strlen(l->text),b=strlen(text);
+		if(a+b>=sizeof(l->text))goto invalid;
+		memcpy(l->text+a,text,b+1);
+	}
+	return 0;
+invalid:
+	d->pending=d->building=d->ready=0;d->failed=1;return 3;
+}
+
 /* Optional S/V/W records do not participate in selection validation.
  * A V record binds a snapshot to an ordinal; complete W options must match
  * its declared mask. Never display partial/mismatched instance details. */
@@ -260,7 +322,7 @@ static int hro_eq_record(HroEqProtocol* state,const char* record) {
 	if(!state->valid) return 0;
 	if(record[0]=='X'||record[0]=='K') {
 		if(!hro_daily_number(&p,&serial,0)||serial!=v->serial) return 0;
-		if(record[0]=='X') {state->valid=0;state->published=0;return 2;}
+		if(record[0]=='X') {state->valid=0;state->published=0;memset(&state->detail,0,sizeof(state->detail));return 2;}
 		v->line_count=0;v->inline_ready=0;state->preview_phase=0;hro_eq_clear_previews(state);
 		memset(v->instances,0,sizeof(v->instances));return 0;
 	}
@@ -271,6 +333,11 @@ static int hro_eq_record(HroEqProtocol* state,const char* record) {
 	case 'W': hro_eq_option_record(state,p);return 0;
 	case 'G': hro_eq_catalog_begin(state,p);return 0;
 	case 'C': hro_eq_catalog_record(state,p);return 0;
+	case 'F':
+		if(!state->building&&v->catalog_ready&&!strcmp(p,"1"))v->catalog_query=1;
+		return 0;
+	case 'Q': case 'D': case 'U': case 'Z':
+		return hro_eq_detail_record(state,record[0],p);
 	case 'L': case 'T': {
 		if(!hro_daily_number(&p,&item,'|')) {if(state->row_phase){state->row_phase=-1;v->rows_ready=0;}return 0;}
 		char text[HRO_EQ_LABEL];
@@ -327,6 +394,7 @@ static int hro_eq_record(HroEqProtocol* state,const char* record) {
 			!hro_daily_number(&p,&count,0)||count>HRO_EQ_MAX_ROWS||
 			(type==HRO_EQ_MENU?!count:count!=0)) return 0;
 		if(state->catalog_valid&&!v->catalog_ready) hro_eq_catalog_invalid(state);
+		memset(&state->detail,0,sizeof(state->detail));
 		v->step=step;v->type=type;v->count=count;
 		state->building=1;state->published=0;
 		memset(v->rows,0,sizeof(v->rows));
@@ -355,6 +423,7 @@ static int hro_eq_record(HroEqProtocol* state,const char* record) {
 }
 static void hro_eq_after_reply(HroEqProtocol* state) {
 	state->published=0;
+	memset(&state->detail,0,sizeof(state->detail));
 	if(state->work.type==HRO_EQ_MENU) {
 		memset(state->icons,0,sizeof(state->icons));
 		memset(state->work.instances,0,sizeof(state->work.instances));
