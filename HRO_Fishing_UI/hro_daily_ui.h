@@ -220,7 +220,6 @@ static void daily_constrain_position(DailyWindowPosition* position, POINT origin
 	}
 }
 
-/* Check actual Z-order rather than assuming ownership is sufficient. */
 /* Item information is independent of the claim and uses the installed
  * itemInfo description. It never requests an item from the map-server. */
 #define DAILY_INFO_W 324
@@ -233,7 +232,7 @@ static void daily_constrain_position(DailyWindowPosition* position, POINT origin
 static HWND daily_info_window_,daily_info_owner_;
 static int daily_info_equipment_;
 static char daily_info_context_[160];
-static int daily_info_open_, daily_info_index_, daily_info_scroll_, daily_info_max_scroll_;
+static int daily_info_open_, daily_info_raise_, daily_info_index_, daily_info_scroll_, daily_info_max_scroll_;
 static unsigned long daily_info_generation_;
 static HroDailyReward daily_info_reward_;
 static HroPreviewText daily_info_text_;
@@ -249,7 +248,7 @@ static int daily_info_run_count_;
 static int daily_info_line_height_;
 
 static void daily_info_close(void) {
-    daily_info_open_ = 0;
+    daily_info_open_ = daily_info_raise_ = 0;
     if (daily_info_window_) {
         daily_drag_end(daily_info_window_,&daily_info_position_);
         ShowWindow(daily_info_window_, SW_HIDE);
@@ -277,12 +276,15 @@ static void daily_info_open_item(HWND owner,int equipment,int index,const HroDai
     if (daily_info_open_ && daily_info_owner_==owner &&
         daily_info_equipment_==equipment && daily_info_generation_==generation &&
         daily_info_index_==index && daily_info_reward_.id==reward->id &&
-        !strcmp(daily_info_context_,context)) return;
-    daily_info_close();
-    if (daily_info_owner_!=owner) {
-        memset(&daily_info_position_,0,sizeof(daily_info_position_));
-        SetWindowLongPtrA(daily_info_window_,GWLP_HWNDPARENT,(LONG_PTR)owner);
+        !strcmp(daily_info_context_,context)) {
+        daily_info_raise_=1;
+        return;
     }
+    daily_info_close();
+    if (daily_info_owner_!=owner)
+        memset(&daily_info_position_,0,sizeof(daily_info_position_));
+    if (GetWindow(daily_info_window_,GW_OWNER)!=owner)
+        SetWindowLongPtrA(daily_info_window_,GWLP_HWNDPARENT,(LONG_PTR)owner);
     daily_info_owner_=owner;
     daily_info_equipment_=equipment;
     daily_info_generation_=generation;
@@ -316,7 +318,7 @@ static void daily_info_open_item(HWND owner,int equipment,int index,const HroDai
         !strcmp(daily_icon_resources_[index],reward->resource))
         daily_info_icon_=(HBITMAP)CopyImage(daily_icons_[index],IMAGE_BITMAP,0,0,LR_CREATEDIBSECTION);
     if (!daily_info_icon_) daily_info_icon_=load_item_image((int)reward->id,reward->resource);
-    daily_info_open_=1;
+    daily_info_open_=daily_info_raise_=1;
     InvalidateRect(daily_info_window_,NULL,FALSE);
 }
 static void daily_info_select(int index) {
@@ -683,6 +685,31 @@ static LRESULT CALLBACK daily_info_window_proc(HWND window, UINT message, WPARAM
 	return DefWindowProcA(window,message,w,l);
 }
 
+/* A popup's logical owner is not enough: showing it with SWP_NOZORDER
+ * can retain stale stacking after a hide, reparent or owner raise. Check
+ * the actual desktop order, but only repair it when necessary. */
+static int daily_info_above_owner(HWND window, HWND owner) {
+    for (HWND previous=GetWindow(window,GW_HWNDPREV);previous;
+        previous=GetWindow(previous,GW_HWNDPREV))
+        if (previous==owner) return 0;
+    return 1;
+}
+
+/* Insert directly above the source window without raising other apps or
+ * its owner group. Never insert after a topmost window (that would put
+ * this popup into the topmost band). HWND_TOP is appropriate when the
+ * source is already the first normal window. */
+static HWND daily_info_insert_after(HWND window, HWND owner, int explicit_raise) {
+    HWND foreground=GetForegroundWindow();
+    if (explicit_raise && foreground && GetAncestor(foreground,GA_ROOTOWNER)==game_)
+        return HWND_TOP;
+    HWND previous=GetWindow(owner,GW_HWNDPREV);
+    if (previous==window) previous=GetWindow(window,GW_HWNDPREV);
+    if (!previous || (GetWindowLongPtrA(previous,GWL_EXSTYLE)&WS_EX_TOPMOST))
+        return HWND_TOP;
+    return previous;
+}
+
 static void daily_info_update_window(void) {
 	if (!daily_info_window_ || !daily_info_open_) return;
 	if (!IsWindow(daily_info_owner_)) { daily_info_close(); return; }
@@ -697,6 +724,19 @@ static void daily_info_update_window(void) {
 		if (IsWindowVisible(daily_info_window_)) ShowWindow(daily_info_window_,SW_HIDE);
 		return;
 	}
+    /* The viewer is reused by Attendance, Enchant and Lapine. Ensure
+     * the real Win32 owner follows the current source, not a stale handle. */
+    if (GetWindow(daily_info_window_,GW_OWNER)!=daily_info_owner_) {
+        SetWindowLongPtrA(daily_info_window_,GWLP_HWNDPARENT,(LONG_PTR)daily_info_owner_);
+        if (GetWindow(daily_info_window_,GW_OWNER)!=daily_info_owner_) {
+            ShowWindow(daily_info_window_,SW_HIDE);
+            return;
+        }
+        daily_info_raise_=1;
+    }
+    if (GetWindowLongPtrA(daily_info_window_,GWL_EXSTYLE)&WS_EX_TOPMOST)
+        SetWindowPos(daily_info_window_,HWND_NOTOPMOST,0,0,0,0,
+            SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER);
 	RECT calendar, client; POINT origin = {0,0};
 	GetWindowRect(daily_info_owner_,&calendar);
 	GetClientRect(game_,&client); ClientToScreen(game_,&origin);
@@ -712,18 +752,30 @@ static void daily_info_update_window(void) {
 	}
 	if (width<1 || height<1) return;
 	int x = calendar.right+4, y = calendar.top;
-	/* On small game windows keep the detail inside the viewport, even if
-	 * it has to overlap part of the calendar. */
-	if (x+width > origin.x+client.right)
-		x = calendar.left-4-width >= origin.x ? calendar.left-4-width : origin.x+client.right-width;
+	/* Prefer a clear side. If neither fits, minimize overlap and keep the
+	 * entire viewer inside the game; manual drag still takes precedence. */
+	int left_room=calendar.left-origin.x;
+	int right_room=origin.x+client.right-calendar.right;
+	if (right_room<width+4) {
+		if (left_room>=width+4) x=calendar.left-4-width;
+		else x=left_room>right_room?origin.x:origin.x+client.right-width;
+	}
 	daily_drag_poll(daily_info_window_,&daily_info_position_,origin);
 	daily_constrain_position(&daily_info_position_,origin,client.right,client.bottom,width,height,&x,&y);
 	RECT current; GetWindowRect(daily_info_window_,&current);
-	if (!IsWindowVisible(daily_info_window_) || current.left != x || current.top != y ||
-		current.right-current.left != width || current.bottom-current.top != height) {
-		SetWindowPos(daily_info_window_,NULL,x,y,width,height,
-			SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_SHOWWINDOW|SWP_NOZORDER);
-		InvalidateRect(daily_info_window_,NULL,FALSE);
+	int visible=IsWindowVisible(daily_info_window_);
+	int reorder=daily_info_raise_ || !visible ||
+		!daily_info_above_owner(daily_info_window_,daily_info_owner_);
+	int moved=current.left!=x || current.top!=y ||
+		current.right-current.left!=width || current.bottom-current.top!=height;
+	if (reorder || moved) {
+		UINT flags=SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_SHOWWINDOW;
+		HWND after=NULL;
+		if (reorder) after=daily_info_insert_after(daily_info_window_,daily_info_owner_,daily_info_raise_);
+		else flags|=SWP_NOZORDER;
+		if (SetWindowPos(daily_info_window_,after,x,y,width,height,flags))
+			daily_info_raise_=0;
+		if (!visible || moved) InvalidateRect(daily_info_window_,NULL,FALSE);
 	}
 }
 

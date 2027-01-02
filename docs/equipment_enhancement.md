@@ -161,3 +161,16 @@ within the session, and successful result panels remain compact. Icons are
 loaded using the existing bounded bitmap batch reader for visible uncached
 rows. All catalogue inspection and Back interactions are local, without
 additional server requests.
+
+### Item information stacking (27.3.10.0)
+
+The shared item viewer verifies its actual source owner and z-order every
+HUD update. On show or repeated inspection it is raised within the game;
+if covered by its source, it is placed directly above that source without
+activating it or making it globally topmost. When the game is in the
+background, unrelated foreground windows retain their stacking order.
+When neither side has enough space, the default position minimizes overlap;
+manual dragging, minimize/restore and closing the source remain unchanged.
+The integration fixture checks actual z-order on overlapping catalogue
+windows, repeated/changed inspection, source raises and Attendance focus
+changes. This is a DLL-only correction with no server/protocol changes.

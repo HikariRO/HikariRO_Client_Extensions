@@ -42,13 +42,29 @@ static int fail(const char* why) {
     return 1;
 }
 
+/* Ownership alone does not detect the reported overlap. Verify the
+ * actual z-order and the absence of the global topmost style. */
+static int window_precedes(HWND window,HWND other) {
+    for(HWND previous=GetWindow(other,GW_HWNDPREV);previous;previous=GetWindow(previous,GW_HWNDPREV))
+        if(previous==window)return 1;
+    return 0;
+}
+static int info_ordered(HWND source) {
+    return IsWindowVisible(info_) && GetWindow(info_,GW_OWNER)==source &&
+        !(GetWindowLongPtrA(info_,GWL_EXSTYLE)&WS_EX_TOPMOST) && window_precedes(info_,source);
+}
+static int wait_info_order(HWND source) {
+    DWORD start=GetTickCount();
+    do {pump();Sleep(25);if(info_ordered(source))return 1;}while(GetTickCount()-start<3000);
+    return 0;
+}
 static int wait_equipment_info(const char* item_name) {
     DWORD start=GetTickCount();char name[128]={0};
     do {
         pump();Sleep(25);
         if(info_ && IsWindowVisible(info_) && GetWindow(info_,GW_OWNER)==equipment_) {
             GetWindowTextA(info_,name,sizeof(name));
-            if(!strcmp(name,item_name))return !(GetWindowLongPtrA(info_,GWL_EXSTYLE)&WS_EX_TOPMOST);
+            if(!strcmp(name,item_name)&&info_ordered(equipment_))return 1;
         }
     } while(GetTickCount()-start<3000);
     fprintf(stderr,"Item popup expected %s, got %s\n",item_name,name);
@@ -188,21 +204,22 @@ int main(void) {
     SendMessageA(attendance_,WM_RBUTTONUP,0,MAKELPARAM(daily_area.right*40/526,daily_area.bottom*95/384));
     daily_start=GetTickCount();
     do {pump();Sleep(25);}while(!IsWindowVisible(info_)&&GetTickCount()-daily_start<3000);
-    if(!IsWindowVisible(info_)||GetWindow(info_,GW_OWNER)!=attendance_||
-        (GetWindowLongPtrA(info_,GWL_EXSTYLE)&WS_EX_TOPMOST))return fail("Attendance item viewer ownership");
+    if(!wait_info_order(attendance_))return fail("Attendance item viewer ownership or z-order");
     HWND daily_other=CreateWindowExA(0,"STATIC","Attendance focus fixture",WS_OVERLAPPEDWINDOW|WS_VISIBLE,
         720,40,200,180,NULL,NULL,GetModuleHandleA(NULL),NULL);
     if(!daily_other)return fail("Attendance focus fixture");
     SetForegroundWindow(daily_other);
     daily_start=GetTickCount();do {pump();Sleep(25);}while(GetTickCount()-daily_start<500);
-    if(!IsWindowVisible(attendance_)||!IsWindowVisible(info_))return fail("Attendance focus loss");
+    if(!IsWindowVisible(attendance_)||!wait_info_order(attendance_))return fail("Attendance focus loss");
+    if(GetForegroundWindow()==daily_other&&!window_precedes(daily_other,info_))
+        return fail("Attendance item viewer raised over unrelated foreground window");
     DestroyWindow(daily_other);
     ShowWindow(owner_,SW_MINIMIZE);
     daily_start=GetTickCount();do {pump();Sleep(25);}while(IsWindowVisible(attendance_)&&GetTickCount()-daily_start<3000);
     if(IsWindowVisible(attendance_)||IsWindowVisible(info_))return fail("Attendance minimized");
     ShowWindow(owner_,SW_RESTORE);SetForegroundWindow(owner_);
     daily_start=GetTickCount();do {pump();Sleep(25);}while((!IsWindowVisible(attendance_)||!IsWindowVisible(info_))&&GetTickCount()-daily_start<3000);
-    if(!IsWindowVisible(attendance_)||!IsWindowVisible(info_))return fail("Attendance restore");
+    if(!IsWindowVisible(attendance_)||!wait_info_order(attendance_))return fail("Attendance restore");
     SendMessageA(attendance_,WM_CLOSE,0,0);
     if(IsWindowVisible(attendance_)||IsWindowVisible(info_))return fail("Attendance close");
     puts("PASS: Attendance and item viewer are owned non-topmost windows, persist through focus changes, minimize/restore and close together.");
@@ -257,6 +274,19 @@ int main(void) {
         UpdateWindow(equipment_);
         SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(35,110));
         if(!wait_equipment_info("Nebula Armor"))return fail("catalogue item information");
+        /* The narrow game fixture forces overlap. Try changing the source
+           and popup stacking, then select an already open item again. */
+        SetWindowPos(equipment_,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER);
+        SetWindowPos(info_,equipment_,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER);
+        if(!wait_info_order(equipment_))return fail("catalogue viewer obscured by owner");
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(35,110));
+        if(!wait_equipment_info("Nebula Armor"))return fail("catalogue repeat inspection");
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(35,72));
+        if(!wait_equipment_info("Nebula Suit"))return fail("catalogue changed inspection");
+        RECT source_bounds,viewer_bounds,overlap;
+        GetWindowRect(equipment_,&source_bounds);GetWindowRect(info_,&viewer_bounds);
+        if(!IntersectRect(&overlap,&source_bounds,&viewer_bounds)||!info_ordered(equipment_))
+            return fail("catalogue overlap fixture or viewer ordering");
         SendMessageA(info_,WM_CLOSE,0,0);
         queued=0;if(ioctlsocket(sender,FIONREAD,&queued)||queued)return fail("catalogue sent traffic");
         SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(60,client.bottom-22));
@@ -327,6 +357,10 @@ int main(void) {
         UpdateWindow(equipment_);
         SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(40,100));
         if(!wait_equipment_info("Nebula Suit"))return fail("empty catalogue inspection");
+        /* Raising the underlying window must not obscure an open viewer.
+           The existing read-only catalogue still has no extra reply. */
+        SetWindowPos(equipment_,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER);
+        if(!wait_info_order(equipment_))return fail("empty catalogue viewer z-order");
         SendMessageA(info_,WM_CLOSE,0,0);
         queued=0;if(ioctlsocket(sender,FIONREAD,&queued)||queued)return fail("empty catalogue sent traffic");
         UpdateWindow(equipment_);
