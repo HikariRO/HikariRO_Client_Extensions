@@ -1,5 +1,6 @@
 #ifndef HRO_DAILY_PROTOCOL_H
 #define HRO_DAILY_PROTOCOL_H
+#include "hro_client_compatibility.h"
 
 /* Private Attendance Check catalogue with optional reward metadata. No item list, dates or
  * entitlement logic are compiled into the DLL. This parser is portable C
@@ -159,23 +160,23 @@ static int hro_daily_complete(const HroDailyCatalog* catalog, const char* record
 static void hro_daily_wire_feed(HroDailyWire* wire, const unsigned char* bytes, size_t length,
 	HroDailyRecordFn record_fn, void* context) {
 	for (size_t index = 0; index < length; ++index) {
-		if (!wire->used && bytes[index] != 0x8e) continue;
+		if (!wire->used && bytes[index] != HRO_RO_PACKET_LO(HRO_RO_PLAYER_CHAT)) continue;
 		wire->bytes[wire->used++] = bytes[index];
 		while (wire->used) {
 			const unsigned char* b = wire->bytes;
 			size_t n = wire->used;
-			unsigned int packet_length = n >= 4 ? b[2] | ((unsigned int)b[3] << 8) : 0;
-			int valid = b[0] == 0x8e && (n < 2 || b[1] == 0) &&
-				(n < 4 || (packet_length >= 4 + HRO_DAILY_MARKER_LEN + 3 && packet_length <= HRO_DAILY_PACKET_MAX));
-			if (valid && n > 4) {
-				size_t compare = n - 4 < HRO_DAILY_MARKER_LEN ? n - 4 : HRO_DAILY_MARKER_LEN;
-				valid = !memcmp(b + 4, HRO_DAILY_MARKER, compare);
+			unsigned int packet_length = n >= HRO_RO_PLAYER_CHAT_TEXT_OFFSET ? b[2] | ((unsigned int)b[3] << 8) : 0;
+			int valid = b[0] == HRO_RO_PACKET_LO(HRO_RO_PLAYER_CHAT) && (n < 2 || b[1] == HRO_RO_PACKET_HI(HRO_RO_PLAYER_CHAT)) &&
+				(n < HRO_RO_PLAYER_CHAT_TEXT_OFFSET || (packet_length >= HRO_RO_PLAYER_CHAT_TEXT_OFFSET + HRO_DAILY_MARKER_LEN + 3 && packet_length <= HRO_DAILY_PACKET_MAX));
+			if (valid && n > HRO_RO_PLAYER_CHAT_TEXT_OFFSET) {
+				size_t compare = n - HRO_RO_PLAYER_CHAT_TEXT_OFFSET < HRO_DAILY_MARKER_LEN ? n - HRO_RO_PLAYER_CHAT_TEXT_OFFSET : HRO_DAILY_MARKER_LEN;
+				valid = !memcmp(b + HRO_RO_PLAYER_CHAT_TEXT_OFFSET, HRO_DAILY_MARKER, compare);
 			}
-			if (valid && n >= 4 && n == packet_length) {
-				if (b[n - 1] == 0 && b[n - 2] == ';' && !memchr(b + 4, 0, n - 5)) {
+			if (valid && n >= HRO_RO_PLAYER_CHAT_TEXT_OFFSET && n == packet_length) {
+				if (b[n - 1] == 0 && b[n - 2] == ';' && !memchr(b + HRO_RO_PLAYER_CHAT_TEXT_OFFSET, 0, n - HRO_RO_PLAYER_CHAT_TEXT_OFFSET - 1)) {
 					char record[HRO_DAILY_PACKET_MAX];
-					size_t size = n - 4 - HRO_DAILY_MARKER_LEN - 2;
-					memcpy(record, b + 4 + HRO_DAILY_MARKER_LEN, size);
+					size_t size = n - HRO_RO_PLAYER_CHAT_TEXT_OFFSET - HRO_DAILY_MARKER_LEN - 2;
+					memcpy(record, b + HRO_RO_PLAYER_CHAT_TEXT_OFFSET + HRO_DAILY_MARKER_LEN, size);
 					record[size] = 0;
 					record_fn(context, record);
 					wire->used = 0;

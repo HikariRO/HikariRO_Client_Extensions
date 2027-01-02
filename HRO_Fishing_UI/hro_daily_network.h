@@ -91,9 +91,9 @@ static int daily_receive(SOCKET socket, char* buffer, int length) {
 		const unsigned char* p = (const unsigned char*)buffer + offset;
 		int packet_length = p[2] | ((int)p[3] << 8);
 		int present = length - offset;
-		int compared = present - 4 < HRO_DAILY_MARKER_LEN ? present - 4 : HRO_DAILY_MARKER_LEN;
-		if (p[0] != 0x8e || p[1] != 0 || packet_length < 4 + HRO_DAILY_MARKER_LEN + 3 ||
-			packet_length > HRO_DAILY_PACKET_MAX || memcmp(p + 4, HRO_DAILY_MARKER, compared)) {
+		int compared = present - HRO_RO_PLAYER_CHAT_TEXT_OFFSET < HRO_DAILY_MARKER_LEN ? present - HRO_RO_PLAYER_CHAT_TEXT_OFFSET : HRO_DAILY_MARKER_LEN;
+		if (p[0] != HRO_RO_PACKET_LO(HRO_RO_PLAYER_CHAT) || p[1] != HRO_RO_PACKET_HI(HRO_RO_PLAYER_CHAT) || packet_length < HRO_RO_PLAYER_CHAT_TEXT_OFFSET + HRO_DAILY_MARKER_LEN + 3 ||
+			packet_length > HRO_DAILY_PACKET_MAX || memcmp(p + HRO_RO_PLAYER_CHAT_TEXT_OFFSET, HRO_DAILY_MARKER, compared)) {
 			++offset; continue;
 		}
 		if (present >= packet_length) {
@@ -152,7 +152,7 @@ static void daily_claim(void) {
 	SOCKET socket = daily_socket_;
 	/* Keep the offer/socket lock until submission finishes so the close
 	 * hook cannot invalidate or recycle the socket midway through send. */
-	const char packet[2] = {(char)0xef, 0x0a};
+	const char packet[HRO_RO_ATTENDANCE_CLAIM_SIZE] = {(char)HRO_RO_PACKET_LO(HRO_RO_ATTENDANCE_CLAIM), HRO_RO_PACKET_HI(HRO_RO_ATTENDANCE_CLAIM)};
 	AcquireSRWLockExclusive(&daily_send_lock_);
 	int sent = real_send(socket, packet, sizeof(packet), 0);
 	if (sent == 1) {

@@ -56,11 +56,11 @@ static void equip_native_dialog(SOCKET socket,const unsigned char* b,int length)
 	if(!equip_visible_||socket!=equip_socket_)return;
 	for(int i=0;i+6<=length;++i) {
 		const unsigned char* p=b+i;unsigned tag=p[0]|((unsigned)p[1]<<8);
-		if(tag==0xb6||tag==0x08d6) {
+		if(tag==HRO_RO_NPC_CLOSE_DIALOG||tag==HRO_RO_NPC_CLOSE_DIALOG_ALT) {
 			uint32_t npc=(uint32_t)p[2]|((uint32_t)p[3]<<8)|((uint32_t)p[4]<<16)|((uint32_t)p[5]<<24);
 			if(npc==equip_current_.npc){equip_invalidate_locked();return;}
 		}
-		if((tag==0xb4||tag==0xb7)&&i+9<=length) {
+		if((tag==HRO_RO_NPC_DIALOG||tag==HRO_RO_NPC_MENU)&&i+9<=length) {
 			unsigned n=p[2]|((unsigned)p[3]<<8);
 			if(n>=9&&n<=2056&&n<=(unsigned)(length-i)&&p[n-1]==0&&!memchr(p+8,0,n-9)) {
 				equip_invalidate_locked();return;
@@ -69,10 +69,10 @@ static void equip_native_dialog(SOCKET socket,const unsigned char* b,int length)
 	}
 }
 static void equip_observe_send(SOCKET socket,const char* data,int length) {
-	if(length!=6&&length!=7)return;
+	if(length!=HRO_RO_NPC_CONTROL_REPLY_SIZE&&length!=HRO_RO_NPC_MENU_REPLY_SIZE)return;
 	const unsigned char* p=(const unsigned char*)data;
 	unsigned tag=p[0]|((unsigned)p[1]<<8);
-	if(!((length==7&&tag==0xb8)||(length==6&&(tag==0xb9||tag==0x146))))return;
+	if(!((length==HRO_RO_NPC_MENU_REPLY_SIZE&&tag==HRO_RO_NPC_SELECT)||(length==HRO_RO_NPC_CONTROL_REPLY_SIZE&&(tag==HRO_RO_NPC_NEXT||tag==HRO_RO_NPC_CLOSE))))return;
 	AcquireSRWLockExclusive(&equip_lock_);
 	if(equip_visible_&&socket==equip_socket_)equip_invalidate_locked();
 	ReleaseSRWLockExclusive(&equip_lock_);
@@ -152,7 +152,7 @@ static void equip_submit(uint32_t serial,uint32_t step,uint32_t choice) {
 		equip_socket_!=equip_cap_socket_||serial!=equip_current_.serial||step!=equip_current_.step) {
 		ReleaseSRWLockExclusive(&equip_lock_);return;
 	}
-	unsigned char packet[7];size_t n=hro_eq_reply(&equip_current_,choice,packet);
+	unsigned char packet[HRO_RO_NPC_MENU_REPLY_SIZE];size_t n=hro_eq_reply(&equip_current_,choice,packet);
 	if(!n) {ReleaseSRWLockExclusive(&equip_lock_);return;}
 	equip_pending_=1;equip_pending_started_=GetTickCount();
 	if(equip_send(equip_socket_,packet,n)) {

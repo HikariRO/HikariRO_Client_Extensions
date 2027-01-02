@@ -16,8 +16,8 @@
 #define HRO_EQ_CATALOG_NAME 65
 #define HRO_EQ_CATALOG_REASON 41
 #define HRO_EQ_DETAIL_MAX 24
-#define HRO_EQ_DETAIL_REQUEST_SIZE 22
-#define HRO_EQ_DETAIL_OPCODE 0x0cfe
+#define HRO_EQ_DETAIL_REQUEST_SIZE HRO_RO_CATALOG_DETAIL_REQUEST_SIZE
+#define HRO_EQ_DETAIL_OPCODE HRO_RO_CATALOG_DETAIL_OPCODE
 /* Catalogue state is presentation only, never an action ordinal. */
 typedef struct HroEqCatalogItem {
 	uint32_t item,status;
@@ -435,38 +435,38 @@ static void hro_eq_after_reply(HroEqProtocol* state) {
 }
 /* Codes and offsets are the standard unshuffled 20250604 NPC responses.
  * Only an action actually published by the server can produce a packet. */
-static size_t hro_eq_reply(const HroEqView* v,uint32_t choice,unsigned char out[7]) {
+static size_t hro_eq_reply(const HroEqView* v,uint32_t choice,unsigned char out[HRO_RO_NPC_MENU_REPLY_SIZE]) {
 	uint16_t tag;
 	if(!v->serial||!v->npc||!v->step) return 0;
 	switch(v->type) {
-	case HRO_EQ_MENU: if(!choice||(choice!=255&&choice>v->count)) return 0;tag=0x00b8;break;
-	case HRO_EQ_NEXT: if(choice) return 0;tag=0x00b9;break;
-	case HRO_EQ_CLOSE: if(choice) return 0;tag=0x0146;break;
+	case HRO_EQ_MENU: if(!choice||(choice!=255&&choice>v->count)) return 0;tag=HRO_RO_NPC_SELECT;break;
+	case HRO_EQ_NEXT: if(choice) return 0;tag=HRO_RO_NPC_NEXT;break;
+	case HRO_EQ_CLOSE: if(choice) return 0;tag=HRO_RO_NPC_CLOSE;break;
 	default:return 0;
 	}
 	out[0]=(unsigned char)tag;out[1]=(unsigned char)(tag>>8);
 	for(int i=0;i<4;++i) out[2+i]=(unsigned char)(v->npc>>(8*i));
-	if(v->type==HRO_EQ_MENU){out[6]=(unsigned char)choice;return 7;}
-	return 6;
+	if(v->type==HRO_EQ_MENU){out[6]=(unsigned char)choice;return HRO_RO_NPC_MENU_REPLY_SIZE;}
+	return HRO_RO_NPC_CONTROL_REPLY_SIZE;
 }
 typedef void (*HroEqRecordFn)(void*,const char*);
 static void hro_eq_wire_feed(HroEqWire* wire,const unsigned char* data,size_t len,HroEqRecordFn fn,void* context) {
 	for(size_t i=0;i<len;++i) {
-		if(!wire->used&&data[i]!=0x8e) continue;
+		if(!wire->used&&data[i]!=HRO_RO_PACKET_LO(HRO_RO_PLAYER_CHAT)) continue;
 		wire->bytes[wire->used++]=data[i];
 		while(wire->used) {
 			const unsigned char* b=wire->bytes;size_t n=wire->used;
 			unsigned int length=n>=4?b[2]|((unsigned)b[3]<<8):0;
-			int valid=b[0]==0x8e&&(n<2||b[1]==0)&&
-				(n<4||(length>=4+HRO_EQ_MARKER_LEN+3&&length<=HRO_EQ_MAX_PACKET));
-			if(valid&&n>4) {
-				size_t compare=n-4<HRO_EQ_MARKER_LEN?n-4:HRO_EQ_MARKER_LEN;
-				valid=!memcmp(b+4,HRO_EQ_MARKER,compare);
+			int valid=b[0]==HRO_RO_PACKET_LO(HRO_RO_PLAYER_CHAT)&&(n<2||b[1]==HRO_RO_PACKET_HI(HRO_RO_PLAYER_CHAT))&&
+				(n < HRO_RO_PLAYER_CHAT_TEXT_OFFSET||(length>=HRO_RO_PLAYER_CHAT_TEXT_OFFSET + HRO_EQ_MARKER_LEN+3&&length<=HRO_EQ_MAX_PACKET));
+			if(valid&&n > HRO_RO_PLAYER_CHAT_TEXT_OFFSET) {
+				size_t compare=n - HRO_RO_PLAYER_CHAT_TEXT_OFFSET<HRO_EQ_MARKER_LEN?n - HRO_RO_PLAYER_CHAT_TEXT_OFFSET:HRO_EQ_MARKER_LEN;
+				valid=!memcmp(b + HRO_RO_PLAYER_CHAT_TEXT_OFFSET,HRO_EQ_MARKER,compare);
 			}
-			if(valid&&n>=4&&n==length) {
-				if(b[n-1]==0&&b[n-2]==';'&&!memchr(b+4,0,n-5)) {
-					char record[HRO_EQ_MAX_PACKET];size_t size=n-4-HRO_EQ_MARKER_LEN-2;
-					memcpy(record,b+4+HRO_EQ_MARKER_LEN,size);record[size]=0;
+			if(valid&&n >= HRO_RO_PLAYER_CHAT_TEXT_OFFSET&&n==length) {
+				if(b[n-1]==0&&b[n-2]==';'&&!memchr(b + HRO_RO_PLAYER_CHAT_TEXT_OFFSET,0,n - HRO_RO_PLAYER_CHAT_TEXT_OFFSET - 1)) {
+					char record[HRO_EQ_MAX_PACKET];size_t size=n - HRO_RO_PLAYER_CHAT_TEXT_OFFSET-HRO_EQ_MARKER_LEN-2;
+					memcpy(record,b+HRO_RO_PLAYER_CHAT_TEXT_OFFSET + HRO_EQ_MARKER_LEN,size);record[size]=0;
 					fn(context,record);wire->used=0;break;
 				}
 				valid=0;

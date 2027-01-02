@@ -28,17 +28,17 @@ static void hro_eq_filter_byte(HroEqFilter* f,unsigned char byte,HroEqRecordFn f
 		const unsigned char* b=f->candidate;
 		size_t n=f->used;
 		unsigned length=n>=4?b[2]|((unsigned)b[3]<<8):0;
-		int valid=b[0]==0x8e&&(n<2||b[1]==0)&&
-			(n<4||(length>=4+HRO_EQ_MARKER_LEN+3&&length<=HRO_EQ_MAX_PACKET));
-		if(valid&&n>4) {
-			size_t compare=n-4<HRO_EQ_MARKER_LEN?n-4:HRO_EQ_MARKER_LEN;
-			valid=!memcmp(b+4,HRO_EQ_MARKER,compare);
+		int valid=b[0]==HRO_RO_PACKET_LO(HRO_RO_PLAYER_CHAT)&&(n<2||b[1]==HRO_RO_PACKET_HI(HRO_RO_PLAYER_CHAT))&&
+			(n < HRO_RO_PLAYER_CHAT_TEXT_OFFSET||(length>=HRO_RO_PLAYER_CHAT_TEXT_OFFSET + HRO_EQ_MARKER_LEN+3&&length<=HRO_EQ_MAX_PACKET));
+		if(valid&&n > HRO_RO_PLAYER_CHAT_TEXT_OFFSET) {
+			size_t compare=n - HRO_RO_PLAYER_CHAT_TEXT_OFFSET<HRO_EQ_MARKER_LEN?n - HRO_RO_PLAYER_CHAT_TEXT_OFFSET:HRO_EQ_MARKER_LEN;
+			valid=!memcmp(b + HRO_RO_PLAYER_CHAT_TEXT_OFFSET,HRO_EQ_MARKER,compare);
 		}
-		if(valid&&n>=4&&n==length) {
-			if(!b[n-1]&&b[n-2]==';'&&!memchr(b+4,0,n-5)) {
+		if(valid&&n >= HRO_RO_PLAYER_CHAT_TEXT_OFFSET&&n==length) {
+			if(!b[n-1]&&b[n-2]==';'&&!memchr(b + HRO_RO_PLAYER_CHAT_TEXT_OFFSET,0,n - HRO_RO_PLAYER_CHAT_TEXT_OFFSET - 1)) {
 				char record[HRO_EQ_MAX_PACKET];
-				size_t size=n-4-HRO_EQ_MARKER_LEN-2;
-				memcpy(record,b+4+HRO_EQ_MARKER_LEN,size);
+				size_t size=n - HRO_RO_PLAYER_CHAT_TEXT_OFFSET-HRO_EQ_MARKER_LEN-2;
+				memcpy(record,b+HRO_RO_PLAYER_CHAT_TEXT_OFFSET + HRO_EQ_MARKER_LEN,size);
 				record[size]=0;f->used=0;
 				fn(context,record);return;
 			}
@@ -55,7 +55,7 @@ static size_t hro_eq_filter_inplace(HroEqFilter* f,unsigned char* data,size_t n,
 	for(size_t i=0;i<n;++i) {
 		unsigned char byte=data[i];
 		// Fast path: no candidate prefix and no earlier queued ordinary bytes.
-		if(!f->used&&!f->ready_count&&byte!=0x8e) {
+		if(!f->used&&!f->ready_count&&byte!=HRO_RO_PACKET_LO(HRO_RO_PLAYER_CHAT)) {
 			data[written++]=byte;continue;
 		}
 		hro_eq_filter_byte(f,byte,fn,context);

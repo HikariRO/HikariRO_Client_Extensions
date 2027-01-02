@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include "hro_client_compatibility.h"
 #include "miniz.h"
 #include "hro_item_preview.h"
 #include "hro_resource_bounds.h"
@@ -701,10 +702,10 @@ static int strip_card_chat_packets(char* data, int length) {
 		unsigned char* packet = (unsigned char*)data + offset;
 		int packet_length = packet[2] | (packet[3] << 8);
 		int marker_offset = -1;
-		if (packet[0] == 0xc1 && packet[1] == 0x02)
-			marker_offset = 12; /* dispbottom / clif_messagecolor */
-		else if (packet[0] == 0x8e && packet[1] == 0x00)
-			marker_offset = 4;  /* clif_displaymessage compatibility */
+		if (packet[0] == HRO_RO_PACKET_LO(HRO_RO_NPC_CHAT) && packet[1] == HRO_RO_PACKET_HI(HRO_RO_NPC_CHAT))
+			marker_offset = HRO_RO_NPC_CHAT_TEXT_OFFSET; /* dispbottom / clif_messagecolor */
+		else if (packet[0] == HRO_RO_PACKET_LO(HRO_RO_PLAYER_CHAT) && packet[1] == HRO_RO_PACKET_HI(HRO_RO_PLAYER_CHAT))
+			marker_offset = HRO_RO_PLAYER_CHAT_TEXT_OFFSET;  /* clif_displaymessage compatibility */
 		if (marker_offset >= 0 && packet_length >= marker_offset + 8 &&
 			offset + marker_offset < length) {
 			static const char card_marker[] = "HROCARD|";
