@@ -4,6 +4,7 @@ on:
     branches:
       - hro_daily_rewards_ui
       - hro_equipment_enhancement_ui
+      - hro_equipment_compatible_catalog
   workflow_dispatch:
 
 permissions:
@@ -262,7 +263,7 @@ jobs:
       - name: Publish only after all checks pass
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ${{ github.ref_name == 'hro_equipment_enhancement_ui' && 'HikariRO-Equipment-ddraw-x86' || 'HikariRO-Attendance-ddraw-x86' }}
+          name: ${{ (github.ref_name == 'hro_equipment_enhancement_ui' || github.ref_name == 'hro_equipment_compatible_catalog') && 'HikariRO-Equipment-ddraw-x86' || 'HikariRO-Attendance-ddraw-x86' }}
           path: |
             candidate/ddraw.dll
             candidate/SHA256SUMS.txt

@@ -113,4 +113,13 @@ static uint32_t hro_eq_navigation_choice(const HroEqView* view,const HroEqPresen
 static const char* hro_eq_visible_label(const HroEqRow* row,const HroEqPresentation* layout) {
 	return layout->direct&&hro_eq_direct_label(row)?row->text+sizeof(HRO_EQ_DIRECT_PREFIX)-1:row->text;
 }
+/* Result/acknowledgement windows only show the catalogue when the server
+ * explicitly published a no-eligible-equipment snapshot. */
+static int hro_eq_catalog_available(const HroEqView* view) {
+	return view->catalog_ready && view->catalog_count &&
+		(view->type==HRO_EQ_MENU || (view->type==HRO_EQ_CLOSE && view->catalog_auto));
+}
+static int hro_eq_catalog_auto_open(const HroEqView* view) {
+	return hro_eq_catalog_available(view)&&view->type==HRO_EQ_CLOSE&&view->catalog_auto;
+}
 #endif

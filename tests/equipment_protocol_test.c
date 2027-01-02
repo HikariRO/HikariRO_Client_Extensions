@@ -288,9 +288,51 @@ static void filter_test(void) {
 	puts("Equipment receive filter: all fragment widths, malformed frames, ordinary chat and EOF passed.");
 }
 
+static void catalog_test(void) {
+	HroEqWire wire={0};HroEqPresentation layout;unsigned char packet[7];
+	memset(&state,0,sizeof(state));published=new_sessions=0;
+	const char* rows[]={
+		"B|90|1234|1","G|90|3|0",
+		"C|90|450172|1|4E6562756C612053756974|456C696769626C65",
+		"C|90|450173|2|4E6562756C612041726D6F72|556E6571756970",
+		"C|90|450174|0|4E6562756C6120526F6265|4E6F74206F776E6564",
+		"K|90","I|90|2|450172","A|90|1|1|2","R|90|1|1|43616E63656C",
+		"R|90|1|2|4E6562756C612053756974","E|90|1"
+	};
+	for(size_t i=0;i<sizeof(rows)/sizeof(rows[0]);++i)emit(&wire,rows[i]);
+	assert(published==1&&state.work.catalog_ready&&state.work.catalog_count==3);
+	assert(hro_eq_catalog_available(&state.work)&&!hro_eq_catalog_auto_open(&state.work));
+	assert(state.work.catalog[1].item==450173&&state.work.catalog[1].status==2&&!strcmp(state.work.catalog[1].reason,"Unequip"));
+	hro_eq_present(&state.work,&layout);assert(layout.count==1&&layout.ordinal[0]==2);
+	assert(hro_eq_primary_choice(&state.work,&layout,0)==2);
+	assert(!hro_eq_primary_choice(&state.work,&layout,1));
+	assert(hro_eq_reply(&state.work,2,packet)==7&&packet[6]==2);
+	hro_eq_after_reply(&state);
+	emit(&wire,"K|90");emit(&wire,"A|90|2|3|0");emit(&wire,"E|90|2");
+	assert(published==2&&!hro_eq_catalog_available(&state.work));
+	/* Empty result is a close-only screen with an automatically visible list. */
+	emit(&wire,"B|91|1234|2");emit(&wire,"G|91|1|1");
+	emit(&wire,"C|91|450172|0|4E6562756C612053756974|4E6F74206F776E6564");
+	emit(&wire,"A|91|1|3|0");emit(&wire,"E|91|1");
+	assert(hro_eq_catalog_auto_open(&state.work)&&state.work.catalog_count==1&&!state.work.count);
+	assert(!hro_eq_reply(&state.work,1,packet)&&hro_eq_reply(&state.work,0,packet)==6);
+	/* New sessions, foreign serials, partial snapshots and duplicate IDs. */
+	emit(&wire,"B|92|1234|1");assert(!state.work.catalog_ready);
+	emit(&wire,"G|92|2|1");emit(&wire,"C|91|450172|0|41|42");
+	emit(&wire,"C|92|450172|0|41|42");emit(&wire,"A|92|1|3|0");emit(&wire,"E|92|1");
+	assert(!hro_eq_catalog_available(&state.work));
+	emit(&wire,"B|93|1234|1");emit(&wire,"G|93|2|0");
+	emit(&wire,"C|93|450172|0|41|42");emit(&wire,"C|93|450172|2|41|42");
+	assert(!state.catalog_valid&&!state.work.catalog_ready);
+	emit(&wire,"G|93|513|1");assert(!state.catalog_valid);
+	emit(&wire,"G|93|1|1");emit(&wire,"C|93|450172|3|41|42");assert(!state.catalog_valid);
+	emit(&wire,"G|93|1|1");emit(&wire,"C|93|450172|1|ZZ|42");assert(!state.catalog_valid);
+	memset(&state,0,sizeof(state));published=new_sessions=0;
+	puts("Equipment catalogue: exact item IDs/status, local-only metadata, close-only list, persistence, invalid/incomplete/stale records passed.");
+}
 int main(void) {
 	filter_test();
-	presentation_test();inline_preview_test();row_preview_test();grouped_preview_test();
+	presentation_test();inline_preview_test();row_preview_test();grouped_preview_test();catalog_test();
 	HroEqWire wire={0};unsigned char raw[96];
 	/* Old login probes and incomplete/malformed begin records must do nothing. */
 	emit(&wire,"H|12345678|474D2049636869676F");

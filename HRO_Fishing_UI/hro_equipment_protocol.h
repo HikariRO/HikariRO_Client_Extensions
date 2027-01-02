@@ -12,6 +12,14 @@
 #define HRO_EQ_MAX_PACKET 260
 #define HRO_EQ_LABEL 81
 #define HRO_EQ_TEXT 481
+#define HRO_EQ_CATALOG_MAX 512
+#define HRO_EQ_CATALOG_NAME 65
+#define HRO_EQ_CATALOG_REASON 41
+/* Catalogue state is presentation only, never an action ordinal. */
+typedef struct HroEqCatalogItem {
+	uint32_t item,status;
+	char name[HRO_EQ_CATALOG_NAME],reason[HRO_EQ_CATALOG_REASON];
+} HroEqCatalogItem;
 
 enum HroEqAction { HRO_EQ_MENU=1, HRO_EQ_NEXT=2, HRO_EQ_CLOSE=3 };
 typedef struct HroEqRow { uint32_t item; char text[HRO_EQ_LABEL]; int received; } HroEqRow;
@@ -22,6 +30,9 @@ typedef struct HroEqView {
 	uint32_t serial,npc,kind,step,type,count,line_count;
 	int inline_ready,rows_ready,grouped;
 	uint32_t preview_count;
+	uint32_t catalog_count;
+	int catalog_ready,catalog_auto;
+	HroEqCatalogItem catalog[HRO_EQ_CATALOG_MAX];
 	HroEqRowPreview previews[HRO_EQ_PREVIEW_ROWS];
 	HroEqRow rows[HRO_EQ_MAX_ROWS];
 	HroEqLine lines[HRO_EQ_MAX_LINES];
@@ -31,6 +42,8 @@ typedef struct HroEqProtocol {
 	uint32_t icons[HRO_EQ_MAX_ROWS];
 	int valid, building, published;
 	int preview_phase,row_phase;
+	uint32_t catalog_expected;
+	int catalog_valid;
 } HroEqProtocol;
 typedef struct HroEqWire { unsigned char bytes[HRO_EQ_MAX_PACKET]; size_t used; } HroEqWire;
 
@@ -123,6 +136,41 @@ static int hro_eq_row_record(HroEqProtocol* state,char type,uint32_t item,const 
 invalid:
 	state->row_phase=-1;v->rows_ready=0;return 1;
 }
+/* Optional catalogue records are isolated from action rows/preview lines.
+ * Missing, malformed, duplicate or incomplete data hides only the catalogue,
+ * never changes an ordinal or permits an additional action. */
+static void hro_eq_catalog_invalid(HroEqProtocol* state) {
+	state->catalog_valid=0;state->work.catalog_ready=0;
+	state->work.catalog_auto=0;state->work.catalog_count=0;
+}
+static void hro_eq_catalog_begin(HroEqProtocol* state,const char* p) {
+	uint32_t n,auto_open;
+	hro_eq_catalog_invalid(state);
+	if(state->building||!hro_daily_number(&p,&n,'|')||!n||n>HRO_EQ_CATALOG_MAX||
+		!hro_daily_number(&p,&auto_open,0)||auto_open>1)return;
+	state->catalog_expected=n;state->catalog_valid=1;state->work.catalog_auto=(int)auto_open;
+}
+static void hro_eq_catalog_record(HroEqProtocol* state,const char* p) {
+	HroEqView* v=&state->work;
+	uint32_t item,status;
+	if(!state->catalog_valid)return;
+	if(state->building||v->catalog_count>=state->catalog_expected||
+		!hro_daily_number(&p,&item,'|')||!item||!hro_daily_number(&p,&status,'|')||status>2)
+		goto invalid;
+	for(uint32_t i=0;i<v->catalog_count;++i)if(v->catalog[i].item==item)goto invalid;
+	const char* sep=strchr(p,'|');
+	if(!sep||sep-p>=2*HRO_EQ_CATALOG_NAME)goto invalid;
+	char hex[2*HRO_EQ_CATALOG_NAME];
+	memcpy(hex,p,(size_t)(sep-p));hex[sep-p]=0;
+	HroEqCatalogItem* entry=&v->catalog[v->catalog_count];
+	if(!hro_eq_decode(hex,entry->name,sizeof(entry->name))||!entry->name[0]||
+		!hro_eq_decode(sep+1,entry->reason,sizeof(entry->reason))||!entry->reason[0])goto invalid;
+	entry->item=item;entry->status=status;++v->catalog_count;
+	if(v->catalog_count==state->catalog_expected)v->catalog_ready=1;
+	return;
+invalid:
+	hro_eq_catalog_invalid(state);
+}
 /* Returns 1 for a complete new action, 2 for a new session/explicit close,
  * 0 for staging. Malformed records invalidate an incomplete action, never
  * publish a partly decoded menu. */
@@ -147,6 +195,8 @@ static int hro_eq_record(HroEqProtocol* state,const char* record) {
 	}
 	if(!hro_daily_number(&p,&serial,'|')||serial!=v->serial) return 0;
 	switch(record[0]) {
+	case 'G': hro_eq_catalog_begin(state,p);return 0;
+	case 'C': hro_eq_catalog_record(state,p);return 0;
 	case 'L': case 'T': {
 		if(!hro_daily_number(&p,&item,'|')) {if(state->row_phase){state->row_phase=-1;v->rows_ready=0;}return 0;}
 		char text[HRO_EQ_LABEL];
@@ -202,6 +252,7 @@ static int hro_eq_record(HroEqProtocol* state,const char* record) {
 			!hro_daily_number(&p,&type,'|')||type<1||type>3||
 			!hro_daily_number(&p,&count,0)||count>HRO_EQ_MAX_ROWS||
 			(type==HRO_EQ_MENU?!count:count!=0)) return 0;
+		if(state->catalog_valid&&!v->catalog_ready) hro_eq_catalog_invalid(state);
 		v->step=step;v->type=type;v->count=count;
 		state->building=1;state->published=0;
 		memset(v->rows,0,sizeof(v->rows));

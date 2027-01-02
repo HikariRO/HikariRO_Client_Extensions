@@ -228,6 +228,9 @@ int main(void) {
     puts("PASS: obsolete equipment login probe produced zero outgoing bytes.");
     const char* equipment_markers[]={
         "HROEQUIP|B|1|1234|2;",
+        "HROEQUIP|G|1|2|0;",
+        "HROEQUIP|C|1|450172|1|4E6562756C612053756974|456C696769626C65;",
+        "HROEQUIP|C|1|450173|0|4E6562756C612041726D6F72|4E6F74206F776E6564;",
         "HROEQUIP|L|1|0|546573742065717569706D656E74;",
         "HROEQUIP|A|1|1|1|2;",
         "HROEQUIP|R|1|1|1|43616E63656C;",
@@ -246,6 +249,22 @@ int main(void) {
         return fail("unsolicited equipment action traffic");
     if(IsWindowVisible(equipment_)) {
         RECT client;GetClientRect(equipment_,&client);UpdateWindow(equipment_);
+        /* Catalogue navigation and inspection send no NPC response. */
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(75,client.bottom-22));
+        DWORD list_start=GetTickCount();
+        do {pump();Sleep(25);GetClientRect(equipment_,&client);}while(client.bottom<380&&GetTickCount()-list_start<3000);
+        if(client.bottom<380)return fail("compatible equipment catalogue open");
+        UpdateWindow(equipment_);
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(35,110));
+        if(!wait_equipment_info("Nebula Armor"))return fail("catalogue item information");
+        SendMessageA(info_,WM_CLOSE,0,0);
+        queued=0;if(ioctlsocket(sender,FIONREAD,&queued)||queued)return fail("catalogue sent traffic");
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(60,client.bottom-22));
+        list_start=GetTickCount();
+        do {pump();Sleep(25);GetClientRect(equipment_,&client);}while(client.bottom>300&&GetTickCount()-list_start<3000);
+        if(client.bottom>300)return fail("catalogue Back");
+        UpdateWindow(equipment_);
+        queued=0;if(ioctlsocket(sender,FIONREAD,&queued)||queued)return fail("catalogue Back sent traffic");
         /* Cancel is ordinal 1 but isn't shown; the first visible row must
            send ordinal 2 (Nebula), not the displayed row number. */
         SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(30,75));
@@ -291,6 +310,33 @@ int main(void) {
         step_start=GetTickCount();
         do {pump();Sleep(25);}while(IsWindowVisible(equipment_)&&GetTickCount()-step_start<3000);
         if(IsWindowVisible(equipment_))return fail("result did not close");
+        /* A no-eligible-equipment result opens the catalogue automatically
+           and has only the ordinary close response, never Apply. */
+        const char* empty_catalog[]={
+            "HROEQUIP|B|99|1234|1;","HROEQUIP|G|99|2|1;",
+            "HROEQUIP|C|99|450172|0|4E6562756C612053756974|4E6F74206F776E6564;",
+            "HROEQUIP|C|99|450173|2|4E6562756C612041726D6F72|556E6571756970;",
+            "HROEQUIP|L|99|0|4E6F20656C696769626C652065717569706D656E74;",
+            "HROEQUIP|A|99|1|3|0;","HROEQUIP|E|99|1;"
+        };
+        for(unsigned i=0;i<sizeof(empty_catalog)/sizeof(empty_catalog[0]);++i)
+            if(!filtered(sender,receiver,empty_catalog[i]))return fail("empty catalogue stream");
+        step_start=GetTickCount();
+        do {pump();Sleep(25);GetClientRect(equipment_,&client);}while((!IsWindowVisible(equipment_)||client.bottom<380)&&GetTickCount()-step_start<3000);
+        if(!IsWindowVisible(equipment_)||client.bottom<380)return fail("automatic catalogue");
+        UpdateWindow(equipment_);
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(40,100));
+        if(!wait_equipment_info("Nebula Suit"))return fail("empty catalogue inspection");
+        SendMessageA(info_,WM_CLOSE,0,0);
+        queued=0;if(ioctlsocket(sender,FIONREAD,&queued)||queued)return fail("empty catalogue sent traffic");
+        UpdateWindow(equipment_);
+        SendMessageA(equipment_,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(client.right-60,client.bottom-22));
+        if(!wait_bytes(sender,6))return fail("empty catalogue OK");
+        n=recv(sender,(char*)choose,sizeof(choose),0);
+        if(n!=6||memcmp(choose,expected_close,6))return fail("empty catalogue close only");
+        step_start=GetTickCount();do {pump();Sleep(25);}while(IsWindowVisible(equipment_)&&GetTickCount()-step_start<3000);
+        if(IsWindowVisible(equipment_))return fail("catalogue still visible");
+        puts("PASS: compatibility catalogue opens locally, inspects unavailable items, Back preserves action ordinal, no-eligible result opens close-only list.");
         /* Single-window YAML mode: two targets, one shared preview,
            no outgoing packet when either row is selected locally. */
         const char* inline_page[]={

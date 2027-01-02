@@ -12,6 +12,7 @@
 #define EQ_CACHE 48
 #define EQ_ROW 32
 #define EQ_HEADER 32
+#define EQ_CATALOG_ROW 38
 #define EQ_FOOTER 42
 typedef struct EquipIcon {uint32_t id;HBITMAP image;int attempted;} EquipIcon;
 static EquipIcon equip_icons_[EQ_CACHE];
@@ -24,6 +25,8 @@ static int equip_ui_pending_,equip_ui_failed_,equip_selected_=-1,equip_row_scrol
 static int equip_result_selected_=-1,equip_result_scroll_;
 static uint32_t equip_ui_serial_,equip_ui_step_;
 static RECT equip_rows_rect_,equip_results_rect_,equip_lines_rect_,equip_primary_rect_,equip_close_rect_;
+static RECT equip_catalog_link_,equip_catalog_rect_;
+static int equip_catalog_open_,equip_catalog_scroll_;
 #define EQ_HIT_MAX (HRO_EQ_MAX_ROWS+HRO_EQ_PREVIEW_ROWS+HRO_EQ_MAX_LINES)
 typedef struct EquipItemHit {
 	RECT icon,row;
@@ -46,8 +49,7 @@ static void equip_text(HDC dc,RECT r,const char* text,COLORREF color,UINT flags)
 	SetBkMode(dc,TRANSPARENT);SetTextColor(dc,color);
 	DrawTextA(dc,text,-1,&r,flags|DT_NOPREFIX);
 }
-static void equip_icon(HDC dc,RECT r,uint32_t id) {
-	if(!id) return;
+static EquipIcon* equip_icon_entry(uint32_t id) {
 	EquipIcon* entry=NULL;
 	for(int i=0;i<EQ_CACHE;++i) if(equip_icons_[i].id==id){entry=&equip_icons_[i];break;}
 	if(!entry) {
@@ -55,6 +57,11 @@ static void equip_icon(HDC dc,RECT r,uint32_t id) {
 		if(entry->image) DeleteObject(entry->image);
 		memset(entry,0,sizeof(*entry));entry->id=id;
 	}
+	return entry;
+}
+static void equip_icon(HDC dc,RECT r,uint32_t id) {
+	if(!id)return;
+	EquipIcon* entry=equip_icon_entry(id);
 	if(!entry->attempted) {
 		entry->attempted=1;
 		if(id<=INT32_MAX)entry->image=load_item_image((int)id,"");
@@ -158,6 +165,72 @@ static void equip_draw_row(HDC dc,RECT pane,int j,int selected,int scroll,uint32
 	char plain[HRO_EQ_TEXT];equip_plain(name,plain,sizeof(plain));
 	equip_text(dc,text,plain,RGB(28,48,58),DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
 }
+/* Reuse the Attendance batch reader for visible, uncached catalogue icons.
+ * Each archive directory is read once per batch, not once per row. */
+static void equip_catalog_warm_icons(int first,int count) {
+	HroBitmapRequest requests[HRO_BITMAP_BATCH_MAX]={0};
+	EquipIcon* entries[HRO_BITMAP_BATCH_MAX];
+	int total=0;
+	for(int i=first;i<first+count&&i<(int)equip_view_.catalog_count&&total<HRO_BITMAP_BATCH_MAX;++i) {
+		uint32_t id=equip_view_.catalog[i].item;
+		EquipIcon* e=equip_icon_entry(id);
+		if(e->attempted)continue;
+		e->attempted=1;
+		if(id>INT32_MAX||!build_item_image_path((int)id,"",requests[total].path,sizeof(requests[total].path)))continue;
+		entries[total++]=e;
+	}
+	if(total) {
+		load_bitmap_batch(requests,total);
+		for(int i=0;i<total;++i)entries[i]->image=requests[i].bitmap;
+	}
+}
+static void equip_catalog_toggle(HWND window,int open) {
+	equip_catalog_open_=open;
+	equip_catalog_scroll_=0;equip_item_hit_count_=0;
+	daily_info_close_equipment(window);
+	InvalidateRect(window,NULL,FALSE);
+}
+static void equip_draw_catalog(HDC dc,RECT r,RECT footer) {
+	const int auto_open=hro_eq_catalog_auto_open(&equip_view_);
+	SetRectEmpty(&equip_rows_rect_);SetRectEmpty(&equip_results_rect_);SetRectEmpty(&equip_lines_rect_);
+	SetRectEmpty(&equip_primary_rect_);SetRectEmpty(&equip_catalog_link_);
+	RECT label={10,EQ_HEADER+3,r.right-10,55};
+	equip_text(dc,label,"COMPATIBLE EQUIPMENT",RGB(48,85,104),DT_LEFT|DT_SINGLELINE|DT_VCENTER);
+	if(auto_open) {
+		RECT hint={10,55,r.right-10,76};
+		equip_text(dc,hint,"No eligible equipment for this operation.",RGB(95,115,123),DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
+	}
+	RECT pane={10,auto_open?79:57,r.right-10,r.bottom-EQ_FOOTER-8};
+	equip_catalog_rect_=pane;
+	equip_fill(dc,pane,RGB(250,252,252));equip_border(dc,pane,RGB(181,199,206));
+	int page=equip_page(pane,EQ_CATALOG_ROW),max=equip_max_scroll((int)equip_view_.catalog_count,page);
+	if(equip_catalog_scroll_>max)equip_catalog_scroll_=max;
+	equip_catalog_warm_icons(equip_catalog_scroll_,page);
+	for(int j=0;j<page;++j) {
+		int i=equip_catalog_scroll_+j;if(i>=(int)equip_view_.catalog_count)break;
+		const HroEqCatalogItem* e=&equip_view_.catalog[i];
+		RECT cell={pane.left+2,pane.top+2+j*EQ_CATALOG_ROW,pane.right-(max?9:2),pane.top+2+(j+1)*EQ_CATALOG_ROW-2};
+		equip_fill(dc,cell,j&1?RGB(239,246,248):RGB(250,252,252));
+		equip_border(dc,cell,RGB(224,233,237));
+		RECT icon={cell.left+5,cell.top+5,cell.left+31,cell.bottom-5};
+		equip_icon(dc,icon,e->item);
+		equip_add_item_hit(icon,cell,pane,e->item,e->name);
+		RECT name={cell.left+38,cell.top+2,cell.right-5,cell.top+19};
+		RECT reason={cell.left+38,cell.top+19,cell.right-5,cell.bottom};
+		equip_text(dc,name,e->name,e->status==1?RGB(28,48,58):RGB(91,106,113),DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
+		equip_text(dc,reason,e->reason,e->status==1?RGB(46,111,76):e->status==2?RGB(132,87,41):RGB(105,119,124),
+			DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
+	}
+	equip_scroll_thumb(dc,pane,equip_catalog_scroll_,(int)equip_view_.catalog_count,page);
+	equip_fill(dc,footer,RGB(222,232,236));
+	if(auto_open) {
+		SetRect(&equip_primary_rect_,r.right-110,r.bottom-33,r.right-10,r.bottom-8);
+		equip_button(dc,equip_primary_rect_,equip_ui_failed_?"Dismiss":"OK",!equip_ui_pending_,1);
+	}else {
+		SetRect(&equip_catalog_link_,10,r.bottom-33,110,r.bottom-8);
+		equip_button(dc,equip_catalog_link_,"Back",!equip_ui_pending_&&!equip_ui_failed_,0);
+	}
+}
 static void equip_draw(HDC dc,RECT r) {
 	equip_item_hit_count_=0;
 	RECT header={0,0,r.right,EQ_HEADER},footer={0,r.bottom-EQ_FOOTER,r.right,r.bottom};
@@ -175,6 +248,10 @@ static void equip_draw(HDC dc,RECT r) {
 		MoveToEx(dc,cx-5,cy-5,NULL);LineTo(dc,cx+6,cy+6);
 		MoveToEx(dc,cx-5,cy+5,NULL);LineTo(dc,cx+6,cy-6);
 		SelectObject(dc,old_pen);DeleteObject(close_pen);
+	}
+	SetRectEmpty(&equip_catalog_link_);SetRectEmpty(&equip_catalog_rect_);
+	if(equip_catalog_open_&&hro_eq_catalog_available(&equip_view_)) {
+		equip_draw_catalog(dc,r,footer);SelectObject(dc,old);return;
 	}
 	int has_rows=equip_layout_.count>0;
 	int split=has_rows?(r.right*46/100):0;
@@ -288,9 +365,14 @@ static void equip_draw(HDC dc,RECT r) {
 			equip_ui_choice()));
 		equip_button(dc,equip_primary_rect_,primary,enabled,1);
 	}
+	// The catalogue is a local, read-only view, not an NPC menu entry.
+	if(hro_eq_catalog_available(&equip_view_)&&!equip_ui_pending_&&!equip_ui_failed_) {
+		SetRect(&equip_catalog_link_,10,r.bottom-33,160,r.bottom-8);
+		equip_button(dc,equip_catalog_link_,"Compatible equipment",1,0);
+	}
 	// The titlebar X is the only cancellation control.
 	int status_right=show_primary?equip_primary_rect_.left-6:r.right-10;
-	RECT status={10,r.bottom-36,status_right,r.bottom-4};
+	RECT status={IsRectEmpty(&equip_catalog_link_)?10:equip_catalog_link_.right+8,r.bottom-36,status_right,r.bottom-4};
 	const char* message=equip_ui_failed_?"Request expired. Reopen or relog.":equip_ui_pending_?"Waiting for server...":
 		(equip_line_scroll_max_||equip_max_scroll((int)equip_layout_.count,equip_page(rows,EQ_ROW)))?"Scroll for more.":"";
 	equip_text(dc,status,message,RGB(73,95,106),DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
@@ -317,6 +399,14 @@ static LRESULT CALLBACK equip_window_proc(HWND window,UINT msg,WPARAM w,LPARAM l
 			equip_drag_=1;GetCursorPos(&equip_drag_start_);
 			RECT r;GetWindowRect(window,&r);equip_drag_origin_.x=r.left;equip_drag_origin_.y=r.top;
 			SetCapture(window);return 0;
+		}
+		if(!equip_ui_pending_&&!equip_ui_failed_&&PtInRect(&equip_catalog_link_,pt)) {
+			equip_catalog_toggle(window,!equip_catalog_open_);return 0;
+		}
+		if(equip_catalog_open_&&hro_eq_catalog_available(&equip_view_)) {
+			if(PtInRect(&equip_primary_rect_,pt)&&hro_eq_catalog_auto_open(&equip_view_))equip_request_close();
+			else equip_inspect(window,equip_item_at(pt,0));
+			return 0;
 		}
 		// Inspecting never submits an NPC response. Row clicks still select,
 		// while clicking the icon also opens its local item information.
@@ -375,7 +465,10 @@ static LRESULT CALLBACK equip_window_proc(HWND window,UINT msg,WPARAM w,LPARAM l
 	case WM_MOUSEWHEEL:{
 		POINT cursor=pt;ScreenToClient(window,&cursor);
 		int delta=(short)HIWORD(w)>0?-1:1;
-		if(equip_layout_.count&&PtInRect(&equip_rows_rect_,cursor)) {
+		if(equip_catalog_open_&&hro_eq_catalog_available(&equip_view_)) {
+			int max=equip_max_scroll((int)equip_view_.catalog_count,equip_page(equip_catalog_rect_,EQ_CATALOG_ROW));
+			equip_catalog_scroll_+=delta;if(equip_catalog_scroll_<0)equip_catalog_scroll_=0;if(equip_catalog_scroll_>max)equip_catalog_scroll_=max;
+		}else if(equip_layout_.count&&PtInRect(&equip_rows_rect_,cursor)) {
 			int max=equip_max_scroll((int)equip_layout_.count,equip_page(equip_rows_rect_,EQ_ROW));
 			equip_row_scroll_+=delta;if(equip_row_scroll_<0)equip_row_scroll_=0;if(equip_row_scroll_>max)equip_row_scroll_=max;
 		}else if(equip_layout_.grouped&&PtInRect(&equip_results_rect_,cursor)) {
@@ -426,6 +519,7 @@ static void equip_update_window(void) {
 		(prev!=equip_seen_generation_&&!equip_ui_pending_&&!equip_ui_failed_))) {
 		equip_ui_serial_=equip_view_.serial;equip_ui_step_=equip_view_.step;
 		hro_eq_present(&equip_view_,&equip_layout_);
+		equip_catalog_open_=hro_eq_catalog_auto_open(&equip_view_);equip_catalog_scroll_=0;
 		equip_selected_=equip_result_selected_=-1;equip_result_scroll_=equip_row_scroll_=equip_line_scroll_=equip_line_scroll_max_=0;
 	}
 	equip_was_active_=active;
@@ -439,7 +533,9 @@ static void equip_update_window(void) {
 	int target_width=equip_layout_.grouped?EQ_GROUP_W:EQ_W,target_height=equip_layout_.grouped?EQ_GROUP_H:EQ_H;
 	/* Small acknowledgement/error panels should not occupy half the game.
 	 * Long result text retains the full scrollable body. */
-	if(equip_view_.type==HRO_EQ_CLOSE&&equip_view_.line_count<=3) {
+	if(equip_catalog_open_&&hro_eq_catalog_available(&equip_view_)) {
+		target_width=EQ_W;target_height=420;
+	} else if(equip_view_.type==HRO_EQ_CLOSE&&equip_view_.line_count<=3) {
 		target_width=440;target_height=190;
 	} else if(!equip_layout_.direct&&equip_layout_.count&&equip_layout_.count<=3&&equip_view_.line_count<=4) {
 		target_height=285;

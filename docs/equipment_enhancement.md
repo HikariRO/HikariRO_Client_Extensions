@@ -143,3 +143,21 @@ Windows hook behavior or a full map-server build.
 - Attendance and its item viewer are owned non-topmost windows, remain visible when the game loses focus, and hide when the game is minimized or closed.
 - Attendance resolves icons into a bounded batch, scans each GRF directory once per batch in DATA.ini order, and loads images on a worker; the UI publishes results together and retains unchanged icons on reopen. Missing assets still use placeholders.
 - Equipment window titles are simply Enchant and Lapine.
+
+### Compatibility catalogue (27.3.9.0)
+
+The normal enhancement screen retains its existing rows and Apply behavior.
+The **Compatible equipment** button opens a local, scrollable, read-only view;
+Back restores the same action and selection. If no eligible inventory item
+exists, the server's ordinary close-only result opens this list directly.
+Clicking any catalogue row or icon opens the shared item-information viewer.
+The player's actual actionable rows remain solely in the NPC menu.
+
+Optional G/C records declare a bounded catalogue of up to 512 unique item IDs,
+the no-eligible flag, inventory status and a short reason/name. They never
+carry selection ordinals. Incomplete/malformed/stale records do not change
+the menu; older DLLs ignore them. The data persists across page navigation
+within the session, and successful result panels remain compact. Icons are
+loaded using the existing bounded bitmap batch reader for visible uncached
+rows. All catalogue inspection and Back interactions are local, without
+additional server requests.
